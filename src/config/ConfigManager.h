@@ -68,17 +68,6 @@ public:
   QJsonObject getRobotConfig(const QString &robotType) const;
   QString getRobotLayout(const QString &robotType) const;
 
-  // --- AR 叠加配置访问器 ---
-  bool getAROverlayEnabled() const;       // AR 叠加是否启用 (默认false)
-  QString getARModelPath() const;         // YOLO 模型路径
-  float getARConfidenceThreshold() const; // 置信度阈值 (默认0.5)
-  float getARNMSThreshold() const;        // NMS 阈值 (默认0.4)
-  float getARSmoothingFactor() const;     // 平滑因子 (默认0.3)
-  int getARMaxMissedFrames() const;       // 最大丢失帧数 (默认10)
-  int getARDetectionInterval() const;     // 检测间隔毫秒 (默认33)
-
-  // --- AR 配置写入接口 ---
-  void setAROverlayEnabled(bool enabled);
 
 signals:
   /**

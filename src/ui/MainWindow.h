@@ -65,8 +65,6 @@ class InfoPanel;
 class OperationsPanel;
 class HelpOverlayWidget;
 class DebugLogWidget;
-class AROverlayManager;
-class AROverlayWidget;
 class HeroVideoWidget;
 class MqttClient; // MQTT 客户端前向声明
 class ClientDevHooks; // 开发钩子前向声明
@@ -161,10 +159,6 @@ private slots:
   void onSettingsLoginRequested(const QString &robotType);
   void onSettingsLogoutRequested();
   void onCommonCommandRequested(int commandType, int param);
-
-  // --- AR 系统槽函数 ---
-  void onARInitializationCompleted(bool success, const QString &message);
-  void onARSettingsChanged();
 
   // --- 由 Lambda 拆出的内部私有槽函数 ---
   void onVideoSourceChanged(const QString &url, bool isPlaying); // 视频源切换
@@ -567,10 +561,6 @@ private:
   int m_screenWidth = 0;                            // 屏幕宽度
   int m_screenHeight = 0;                           // 屏幕高度
 
-
-  // --- AR 与增强现实 ---
-  AROverlayManager *m_arManager = nullptr; // AR覆盖层管理器
-  AROverlayWidget *m_arWidget = nullptr;   // AR渲染窗口
 
   // --- 调试与模拟 ---
   class ProtocolSimulator *m_simulator = nullptr; // 协议数据模拟器

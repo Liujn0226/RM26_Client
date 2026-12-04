@@ -16,7 +16,6 @@
 | [Protocol Buffers](https://github.com/protocolbuffers/protobuf/blob/main/LICENSE) | 协议序列化 | BSD-3-Clause | 保留许可证和版权声明，记录生成器及运行库版本。 |
 | [Abseil](https://github.com/abseil/abseil-cpp/blob/master/LICENSE) | Protobuf 相关基础库 | Apache-2.0 | 随发行包提供许可证和 NOTICE 要求。 |
 | [Eclipse Paho MQTT C](https://github.com/eclipse-paho/paho.mqtt.c/blob/master/LICENSE) | MQTT 通信 | EPL-2.0 OR EDL-1.0 | 明确采用的授权路径，并保留对应文本和声明。 |
-| [ONNX Runtime](https://github.com/microsoft/onnxruntime/blob/main/LICENSE) | 可选目标检测运行时 | MIT | 仅在启用相关功能时纳入发行清单，并核对模型自身授权。 |
 | [OpenCV](https://opencv.org/license/) | 图像和训练工具相关能力 | Apache-2.0，发行包还包含第三方组件 | 根据实际使用和二进制包附带的第三方清单复核。 |
 
 ## 模拟器直接依赖
@@ -48,7 +47,6 @@
 ## 其他开发依赖
 
 - 当前仓库不捆绑第三方字体；客户端从系统已安装字体中选择可用项。未来如随发行包加入字体，必须同时登记来源、许可证文本和再分发范围。
-- `tools/yolo_training/requirements.txt` 包含 Ultralytics、PyTorch、Roboflow 等可选训练依赖。使用或再分发训练工具与模型前，应分别核查对应版本的许可证；不要假定它们自动适用项目许可证。
 
 ## 不属于第三方开源依赖的内容
 

@@ -14,7 +14,6 @@ docs/communications/assets/2026-rm26-custom-client/videos/*.mp4 -filter -diff -m
 # 压缩包和模型文件
 *.zip filter=lfs diff=lfs merge=lfs -text
 *.tar.gz filter=lfs diff=lfs merge=lfs -text
-*.onnx filter=lfs diff=lfs merge=lfs -text
 *.pth filter=lfs diff=lfs merge=lfs -text
 *.weights filter=lfs diff=lfs merge=lfs -text
 

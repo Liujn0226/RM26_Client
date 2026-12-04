@@ -49,7 +49,6 @@ ASSET_SUFFIXES = {
     ".mp3",
     ".mp4",
     ".ogg",
-    ".onnx",
     ".otf",
     ".png",
     ".pt",

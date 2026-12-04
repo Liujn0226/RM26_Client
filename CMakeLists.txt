@@ -220,33 +220,6 @@ else()
     endif()
 endif()
 
-# ONNX Runtime 用于可选目标检测
-if(APPLE)
-    set(ONNXRUNTIME_ROOT "/opt/homebrew/opt/onnxruntime")
-elseif(WIN32)
-    # Windows 通过标准搜索路径或用户提供的 ONNXRUNTIME_ROOT 定位运行库。
-    if(NOT DEFINED ONNXRUNTIME_ROOT)
-        message(STATUS "Windows: Set ONNXRUNTIME_ROOT if AR features are needed")
-    endif()
-endif()
-
-if(DEFINED ONNXRUNTIME_ROOT AND EXISTS "${ONNXRUNTIME_ROOT}")
-    set(ONNXRUNTIME_INCLUDE_DIRS "${ONNXRUNTIME_ROOT}/include")
-    # Windows 构建阶段链接 .lib，运行阶段再部署对应 DLL。
-    if(WIN32)
-        set(ONNXRUNTIME_LIBRARIES "${ONNXRUNTIME_ROOT}/lib/onnxruntime.lib")
-    else()
-        set(ONNXRUNTIME_LIBRARIES "${ONNXRUNTIME_ROOT}/lib/libonnxruntime.dylib")
-    endif()
-
-    message(STATUS "ONNX Runtime found: ${ONNXRUNTIME_ROOT}")
-    message(STATUS "ONNX Runtime include: ${ONNXRUNTIME_INCLUDE_DIRS}")
-    set(ONNXRUNTIME_FOUND TRUE)
-else()
-    message(WARNING "ONNX Runtime not found. AR overlay will be disabled.")
-    set(ONNXRUNTIME_FOUND FALSE)
-endif()
-
 # Protobuf 代码生成
 file(GLOB PROTO_FILES "src/network/proto/*.proto")
 # 手工声明生成步骤，规避 Visual Studio 下 protobuf::protoc 触发的 MSB8066。
@@ -391,24 +364,6 @@ set(HEADERS
 # 编译业务源码前先生成 Protobuf 头文件。
 set_source_files_properties(${SOURCES} PROPERTIES OBJECT_DEPENDS "${PROTO_HDRS}")
 
-# AR 叠加系统源文件 (可选，依赖 ONNX Runtime)
-if(ONNXRUNTIME_FOUND)
-    set(AR_SOURCES
-        src/core/YoloDetector.cpp
-        src/core/TargetTracker.cpp
-        src/widgets/AROverlayManager.cpp
-        src/widgets/AROverlayWidget.cpp
-    )
-    set(AR_HEADERS
-        src/core/YoloDetector.h
-        src/core/TargetTracker.h
-        src/widgets/AROverlayManager.h
-        src/widgets/AROverlayWidget.h
-    )
-    list(APPEND SOURCES ${AR_SOURCES})
-    list(APPEND HEADERS ${AR_HEADERS})
-    message(STATUS "AR Overlay system enabled")
-endif()
 
 # 本地配置优先；干净克隆没有 config.json 时使用公开示例生成运行配置。
 set(RM26_CONFIG_EXAMPLE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/config.example.json")
@@ -473,12 +428,6 @@ if(PAHO_MQTT_FOUND)
     target_compile_definitions(RoboMasterClientLib PUBLIC RM_HAS_MQTT)
 endif()
 
-# ONNX Runtime 头文件与能力标记
-if(ONNXRUNTIME_FOUND)
-    target_include_directories(RoboMasterClientLib PUBLIC ${ONNXRUNTIME_INCLUDE_DIRS})
-    target_compile_definitions(RoboMasterClientLib PUBLIC RM_HAS_AR_OVERLAY)
-endif()
-
 if(RM26_ENABLE_DEVTOOLS)
     target_compile_definitions(RoboMasterClientLib PUBLIC RM26_ENABLE_DEVTOOLS)
 endif()
@@ -509,11 +458,6 @@ if(RM_HAS_FFMPEG)
     target_include_directories(RoboMasterClientLib PUBLIC ${FFMPEG_INCLUDE_DIRS})
     target_link_directories(RoboMasterClientLib PUBLIC ${FFMPEG_LIBRARY_DIRS})
     target_link_libraries(RoboMasterClientLib PUBLIC ${FFMPEG_LIBRARIES})
-endif()
-
-# ONNX Runtime 链接库
-if(ONNXRUNTIME_FOUND)
-    target_link_libraries(RoboMasterClientLib PUBLIC ${ONNXRUNTIME_LIBRARIES})
 endif()
 
 # Paho MQTT 链接库

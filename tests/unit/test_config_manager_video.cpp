@@ -6,11 +6,6 @@ class TestConfigManagerVideo : public QObject {
   Q_OBJECT
 
 private slots:
-  void optionalArModelIsNotAssumed() {
-    QCOMPARE(ConfigManager::instance().getARModelPath(), QString());
-    QVERIFY(!ConfigManager::instance().getAROverlayEnabled());
-  }
-
   void industrialCameraGridEnvironmentOverride() {
     const QByteArray previousValue = qgetenv("RM_HERO_CAMERA_GRID");
 

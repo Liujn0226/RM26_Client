@@ -50,7 +50,7 @@
 切换到 `binary` 前至少需要：
 
 - CMake 提供可复核的 `install()` 安装树；
-- Qt/QML 插件和启用的 FFmpeg、Paho、Protobuf、Abseil、ONNX Runtime 等运行依赖随包部署；
+- Qt/QML 插件和启用的 FFmpeg、Paho、Protobuf、Abseil 等运行依赖随包部署；
 - 应用名、版本、图标、Bundle ID 或 Windows VERSIONINFO 等平台元数据完整；
 - 从干净环境安装后，在源码树外、任意当前目录下完成启动和基本功能 smoke test；
 - 产物内不包含本机绝对路径、临时配置、开发缓存或未批准素材；
@@ -128,7 +128,7 @@ SHA-256，并记录文件数。它能发现索引中的增删和内容替换，�
 每个发行物应保存实际启用的功能和精确依赖版本。自动探测到依赖后静默改变功能集，不属于可复现
 发行。二进制发布还需要：
 
-- 锁定或记录 Qt、Protobuf、Abseil、FFmpeg、Paho、ONNX Runtime 的来源和版本；
+- 锁定或记录 Qt、Protobuf、Abseil、FFmpeg、Paho的来源和版本；
 - 记录静态或动态链接方式及随包文件；
 - 使用与项目许可证兼容的 FFmpeg 构建选项，单独复核 GPL 组件；
 - 收集随包第三方许可证文本；

@@ -53,13 +53,17 @@ class ExampleConfigTest(unittest.TestCase):
         self.assertIn("secret:field", self._codes(payload))
 
     def test_absolute_and_parent_paths_are_rejected(self) -> None:
-        payload = copy.deepcopy(self.payload)
-        payload["video"]["default_path"] = "/Users/example/demo.mov"
-        payload["ar_overlay"]["model_path"] = "../models/demo.onnx"
+        for path in ("/Users/example/demo.mov", "../videos/demo.mov"):
+            with self.subTest(path=path):
+                payload = copy.deepcopy(self.payload)
+                payload["video"]["default_path"] = path
 
-        issues = check_example_config.validate_example_config(payload)
+                issues = check_example_config.validate_example_config(payload)
 
-        self.assertEqual(2, sum(issue.code == "path:unsafe" for issue in issues))
+                self.assertIn(
+                   ("path:unsafe", "video.default_path"),
+                   {(issue.code, issue.path) for issue in issues},
+                )
 
     def test_invalid_ports_and_robot_id_are_rejected(self) -> None:
         payload = copy.deepcopy(self.payload)

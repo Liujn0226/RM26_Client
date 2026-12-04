@@ -225,50 +225,6 @@ QString ConfigManager::getRobotLayout(const QString &robotType) const {
   return getRobotConfig(robotType)["ui_layout"].toString("standard");
 }
 
-// --- AR 叠加配置访问器 ---
-
-bool ConfigManager::getAROverlayEnabled() const {
-  return m_config["ar_overlay"].toObject()["enabled"].toBool(false);
-}
-
-QString ConfigManager::getARModelPath() const {
-  return m_config["ar_overlay"].toObject()["model_path"].toString();
-}
-
-float ConfigManager::getARConfidenceThreshold() const {
-  return static_cast<float>(
-      m_config["ar_overlay"].toObject()["confidence_threshold"].toDouble(0.5));
-}
-
-float ConfigManager::getARNMSThreshold() const {
-  return static_cast<float>(
-      m_config["ar_overlay"].toObject()["nms_threshold"].toDouble(0.4));
-}
-
-float ConfigManager::getARSmoothingFactor() const {
-  return static_cast<float>(
-      m_config["ar_overlay"].toObject()["smoothing_factor"].toDouble(0.3));
-}
-
-int ConfigManager::getARMaxMissedFrames() const {
-  return m_config["ar_overlay"].toObject()["max_missed_frames"].toInt(10);
-}
-
-int ConfigManager::getARDetectionInterval() const {
-  return m_config["ar_overlay"].toObject()["detection_interval_ms"].toInt(33);
-}
-
-void ConfigManager::setAROverlayEnabled(bool enabled) {
-  QMutexLocker locker(&m_mutex);
-  QJsonObject arConfig = m_config["ar_overlay"].toObject();
-  if (arConfig["enabled"].toBool() != enabled) {
-    arConfig["enabled"] = enabled;
-    m_config["ar_overlay"] = arConfig;
-
-    // 发送配置变更信号
-    emit configReloaded();
-  }
-}
 
 QString ConfigManager::getEnvOrConfigString(const char *envName,
                                             const QString &section,

@@ -74,10 +74,6 @@
 #include "MainWindowStatePolicy.h"
 #include "ExchangeCommandPolicy.h"
 #include "PopupOverlayPolicy.h"
-#ifdef RM_HAS_AR_OVERLAY
-#include "../widgets/AROverlayManager.h"
-#include "../widgets/AROverlayWidget.h"
-#endif
 #include "MainWindow.h"
 #include <QFontDatabase>
 #include <QQmlContext>
@@ -697,13 +693,6 @@ void MainWindow::initializeCore() {
   // 设置音频
   setupAudio();
 
-#ifdef RM_HAS_AR_OVERLAY
-  // 初始化 AR 系统
-  m_arManager = new AROverlayManager(m_gameData, this);
-  connect(m_arManager, &AROverlayManager::initializationCompleted, this,
-          &MainWindow::onARInitializationCompleted);
-#endif
-
   // 初始化协议模拟器
   m_simulator = new ProtocolSimulator(this);
 
@@ -1302,19 +1291,6 @@ void MainWindow::setupConnections() {
               }
             });
   }
-
-#ifdef RM_HAS_AR_OVERLAY
-  // --- AR 系统连接 ---
-  if (m_videoBackground && m_arManager) {
-    // 视频帧传输: VideoBackgroundWidget -> AROverlayManager
-    connect(m_videoBackground, &VideoBackgroundWidget::frameUpdated,
-            m_arManager, &AROverlayManager::processFrame);
-  }
-
-  // 配置变更
-  connect(&ConfigManager::instance(), &ConfigManager::configReloaded, this,
-          &MainWindow::onARSettingsChanged);
-#endif
 
   // --- 模拟器连接 ---
   if (m_simulator) {
@@ -2273,30 +2249,6 @@ void MainWindow::createCenterArea() {
   centerLayout->setColumnStretch(2, 1); // 右侧留白
 
   // 0. 视频背景已在 initializeLayout 中移动，以覆盖全屏
-
-#ifdef RM_HAS_AR_OVERLAY
-  // 0.5 AR 叠加层 (在视频之上，其他控件之下)
-  if (m_arManager) {
-    m_arWidget = new AROverlayWidget(m_centerArea);
-    // 初始大小跟随 centerArea，后续由 resizeEvent 维护
-    m_arWidget->resize(m_centerArea->size());
-    // 绑定管理器
-    m_arManager->setOverlayWidget(m_arWidget);
-    // 默认隐藏，等待初始化成功且配置开启
-    m_arWidget->hide();
-
-    // 模型不随源码提供；只有配置了明确路径时才初始化可选 AR 能力。
-    const QString modelPath = ConfigManager::instance().getARModelPath().trimmed();
-    if (!modelPath.isEmpty()) {
-      m_arManager->initialize(modelPath);
-    } else {
-      qInfo() << "AR overlay model is not configured; initialization skipped";
-    }
-
-    // 应用配置
-    onARSettingsChanged();
-  }
-#endif
 
   // 2. 准星和热量环容器 (位于中心)
   // 创建一个容器来容纳准星和热量环，确保它们重叠
@@ -8007,62 +7959,6 @@ void MainWindow::resizeEvent(QResizeEvent *event) {
   }
   ensureInteractivePanelsRaisedIfVisible();
   updateDeployModePanelGeometry();
-#ifdef RM_HAS_AR_OVERLAY
-  // 调整 AR 叠加层大小以匹配视频区域
-  if (m_arWidget && m_centerArea) {
-    m_arWidget->resize(m_centerArea->size());
-    m_arWidget->move(0, 0);
-  }
-#endif
-}
-
-// --- AR 系统槽函数 ---
-void MainWindow::onARInitializationCompleted(bool success,
-                                             const QString &message) {
-#ifdef RM_HAS_AR_OVERLAY
-  if (success) {
-    qDebug() << "AR System Initialized Successfully";
-    if (ConfigManager::instance().getAROverlayEnabled()) {
-      m_arManager->setEnabled(true);
-      if (m_arWidget)
-        m_arWidget->show();
-    }
-  } else {
-    qWarning() << "AR System Initialization Failed:" << message;
-  }
-#else
-  Q_UNUSED(success);
-  Q_UNUSED(message);
-#endif
-}
-
-void MainWindow::onARSettingsChanged() {
-#ifdef RM_HAS_AR_OVERLAY
-  if (!m_arManager)
-    return;
-
-  ConfigManager &config = ConfigManager::instance();
-  bool enabled = config.getAROverlayEnabled();
-
-  // 如果未初始化成功，不开启
-  if (enabled && !m_arManager->isInitialized()) {
-    // AR 通常在启动时完成初始化；运行期启用但尚未初始化时，本路径暂不补做初始化。
-    // 状态下开关
-  }
-
-  if (m_arManager->isInitialized()) {
-    m_arManager->setEnabled(enabled);
-    if (m_arWidget)
-      m_arWidget->setVisible(enabled);
-  }
-
-  // 更新参数
-  m_arManager->setConfidenceThreshold(config.getARConfidenceThreshold());
-  m_arManager->setNMSThreshold(config.getARNMSThreshold());
-  m_arManager->setSmoothingFactor(config.getARSmoothingFactor());
-  m_arManager->setMaxMissedFrames(config.getARMaxMissedFrames());
-  m_arManager->setDetectionInterval(config.getARDetectionInterval());
-#endif
 }
 
 /**

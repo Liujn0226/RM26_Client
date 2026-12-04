@@ -88,15 +88,5 @@
                 "descend": "Ctrl"
             }
         }
-    },
-    "ar_overlay": {
-        "enabled": false,
-        "model_path": "",
-        "confidence_threshold": 0.5,
-        "nms_threshold": 0.4,
-        "smoothing_factor": 0.3,
-        "max_missed_frames": 10,
-        "detection_interval_ms": 33,
-        "_comment": "示例不附带模型；启用前请自行提供已获授权的仓库相对路径"
     }
 }

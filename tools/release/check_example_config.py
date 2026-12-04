@@ -20,7 +20,6 @@ REQUIRED_ROOT_OBJECTS = (
     "network",
     "video",
     "robots",
-    "ar_overlay",
 )
 
 REQUIRED_UI_TEXT = (
@@ -352,36 +351,6 @@ def _validate_robots(
                 )
             )
 
-
-def _validate_ar(ar_overlay: dict[str, object], issues: list[ConfigIssue]) -> None:
-    if not isinstance(ar_overlay.get("enabled"), bool):
-        issues.append(
-            ConfigIssue("type:boolean", "ar_overlay.enabled", "必须是布尔值")
-        )
-    model_path = _string(
-        ar_overlay, "model_path", issues, path="ar_overlay", allow_empty=True
-    )
-    _safe_relative_path(model_path, "ar_overlay.model_path", issues)
-    for key in ("confidence_threshold", "nms_threshold", "smoothing_factor"):
-        _number_between_zero_and_one(ar_overlay, key, issues, path="ar_overlay")
-    _integer(
-        ar_overlay,
-        "max_missed_frames",
-        issues,
-        path="ar_overlay",
-        minimum=0,
-        maximum=10000,
-    )
-    _integer(
-        ar_overlay,
-        "detection_interval_ms",
-        issues,
-        path="ar_overlay",
-        minimum=1,
-        maximum=60000,
-    )
-
-
 def validate_example_config(payload: object) -> tuple[ConfigIssue, ...]:
     """返回示例配置中的全部问题；空元组表示通过。"""
 
@@ -422,10 +391,6 @@ def validate_example_config(payload: object) -> tuple[ConfigIssue, ...]:
     robots = sections.get("robots")
     if robots is not None:
         _validate_robots(robots, issues)
-
-    ar_overlay = sections.get("ar_overlay")
-    if ar_overlay is not None:
-        _validate_ar(ar_overlay, issues)
 
     return tuple(issues)
 
