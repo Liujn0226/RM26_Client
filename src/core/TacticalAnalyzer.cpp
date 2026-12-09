@@ -291,7 +291,7 @@ void TacticalAnalyzer::loadMockData() {
     {
         KeyEventItem ev;
         ev.time = "3:15"; ev.icon = "⚠";
-        ev.text = "敌方英雄狙击伤害 450"; ev.color = "#d52424"; ev.priority = "P2";
+        ev.text = "蓝方临时占领 R 基地阵地"; ev.color = "#d52424"; ev.priority = "P2";
         events.append(toVariantMap(ev));
     }
     m_snapshot.keyEvents = events;

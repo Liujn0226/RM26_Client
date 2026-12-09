@@ -2170,7 +2170,7 @@ if (!hasSocketIo || !hasVue) {
             this.sendCommand('referee_warning', { robot_id: robotId, level: level });
         },
         issueDoubleYellow() {
-            this.sendCommand('referee_warning', { level: 2, robot_id: 0 });
+            this.sendCommand('referee_warning', { level: 1, robot_id: 0 });
         },
         triggerOverheat(index) {
             this.sendCommand('set_robot_detail', {

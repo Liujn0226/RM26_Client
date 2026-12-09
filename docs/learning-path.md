@@ -132,17 +132,16 @@ ctest --preset release -R "TestProtobuf|TestProtocol|TestGameData" --output-on-f
 **学习目标：**理解 QML 动作如何经过有类型的 C++ 接口、频率限制和 MQTT 发布，使页面与协议
 细节保持解耦。
 
-可以从 `CommonCommand` 或 `AssemblyCommand` 选择一条路径：
+下面以 `CommonCommand` 为例追踪界面命令：
 
-1. [`ExchangePanel.qml`](../src/qml/ExchangePanel.qml)、
-   [`ExchangePanelEngineer.qml`](../src/qml/ExchangePanelEngineer.qml) 或
+1. [`ExchangePanel.qml`](../src/qml/ExchangePanel.qml)或
    [`RobotRespawn.qml`](../src/qml/RobotRespawn.qml) 发起动作；
 2. [`NetworkManager.cpp`](../src/network/NetworkManager.cpp) 序列化并执行频率限制；
 3. [`MqttManager.cpp`](../src/network/MqttManager.cpp) 发布消息；
 4. [`mqtt_publisher.py`](../sim/server/mqtt_publisher.py) 在本地模拟环境接收并解释命令。
 
 ```bash
-git grep -n "sendCommonCommand\|sendAssemblyCommand\|CommonCommand\|AssemblyCommand" -- \
+git grep -n "sendCommonCommand\|CommonCommand" -- \
   src/qml src/network sim/server/mqtt_publisher.py
 
 ctest --preset release -R "TestExchangeCommandPolicy|TestProtobuf|TestMqttManager" \

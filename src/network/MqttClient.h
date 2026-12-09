@@ -129,12 +129,10 @@ private:
       "CustomByteBlock",
       "TechCoreMotionStateSync",
       "RobotPerformanceSelectionSync",
-      "DeployModeStatusSync",
       "RuneStatusSync",
       "SentryStatusSync",
       "DartSelectTargetStatusSync",
       "SentryCtrlResult",
-      "AirSupportStatusSync",
       "PenaltyInfo"
   };
 

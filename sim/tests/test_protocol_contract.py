@@ -41,6 +41,26 @@ class ProtocolContractTest(unittest.TestCase):
         )
         return publisher, published
 
+    def test_penalty_info_matches_operator_and_uses_mqtt_warning_types(self):
+        publisher, published = self._publisher()
+        publisher.current_robot_id = 101
+        publisher.state_manager.get_warning_events = lambda: [
+            {"level": 2, "offending_robot_id": 1, "count": 1},
+            {"level": 2, "offending_robot_id": 101, "count": 3},
+            {"level": 1, "offending_robot_id": 0, "count": 1},
+            {"level": 4, "offending_robot_id": 0, "count": 1},
+            {"level": 4, "penalty_type": 4, "offending_robot_id": 101},
+            {"level": 6, "offending_robot_id": 101, "penalty_effect_sec": 15},
+        ]
+
+        publisher._publish_pending_warnings()
+
+        self.assertEqual(["PenaltyInfo"] * 4, [topic for topic, _, _ in published])
+        penalties = [pb.PenaltyInfo.FromString(payload) for _, payload, _ in published]
+        self.assertEqual([1, 2, 4, 6], [penalty.penalty_type for penalty in penalties])
+        self.assertEqual(3, penalties[0].total_penalty_num)
+        self.assertEqual(15, penalties[-1].penalty_effect_sec)
+
     def test_official_descriptor_fields_and_presence(self):
         expected_fields = {
             "GameStatus": [

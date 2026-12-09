@@ -439,31 +439,6 @@ static QString miniMapCommandLabelForKey(Qt::Key key) {
   }
 }
 
-static QString event8CounteredSoundFile(const QString &rawSelector) {
-  const QString selector = rawSelector.trimmed().toLower();
-  bool ok = false;
-  const int remainingCounterCount = selector.toInt(&ok);
-
-  // 协议约定：event=8 的 param 为“己方剩余可反制次数”。
-  if (ok) {
-    switch (remainingCounterCount) {
-    case 4:
-      return QStringLiteral("resources/sounds/反制无人机第一次.mp3");
-    case 3:
-      return QStringLiteral("resources/sounds/反制无人机第二次.mp3");
-    case 2:
-      return QStringLiteral("resources/sounds/反制无人机第三次.mp3");
-    default:
-      break;
-    }
-  }
-
-
-
-  // 兜底仍给一个占位音效，避免参数异常时完全静音。
-  return QStringLiteral("resources/sounds/反制无人机第一次.mp3");
-}
-
 QString MainWindow::allyBaseArmorOpenedSoundFileName() {
   return QStringLiteral("我方基地护甲展开.mp3");
 }
@@ -684,9 +659,6 @@ void MainWindow::initializeCore() {
   // 初始化调试日志窗口
   m_debugLogWidget = new DebugLogWidget(); // 独立窗口
 
-  // 默认兑换面板
-  m_exchangeQmlSource = "qrc:/qml/ExchangePanel.qml";
-
   // 设置按键面板
   setupKeyPanels();
 
@@ -890,7 +862,8 @@ void MainWindow::setupConnections() {
   });
   connect(m_gameData, &GameData::myRobotUpdated, this, [this]() {
     updateCurrentRobotPanel();
-    updateExchangeHintText(m_exchangeQmlSource);
+    updateExchangeHintText(
+    );
     syncSettingsPanelState();
   });
   connect(m_gameData, &GameData::gameResultReceived, this,
@@ -945,9 +918,6 @@ void MainWindow::setupConnections() {
             if (m_battleMessage) {
               m_battleMessage->showRuneActived(runeType);
             }
-            if (m_gameData->airSupportIsBeingTargeted() == 1) {
-              return;
-            }
             if (!m_qmlEventMessagePanel) {
               return;
             }
@@ -976,21 +946,16 @@ void MainWindow::setupConnections() {
               return;
             }
 
-            const bool laserTargeted =
-                m_gameData->airSupportIsBeingTargeted() == 1;
-            int displayToken =
-                m_qmlEventMessagePanel->property("displayToken").toInt();
-            if (!laserTargeted) {
-              if (QObject *rootObject = m_qmlEventMessagePanel->rootObject()) {
-                rootObject->setProperty("panelMode", "dart");
-              }
-
-              // 显示面板
-              ++displayToken;
-              m_qmlEventMessagePanel->setProperty("displayToken", displayToken);
-              m_qmlEventMessagePanel->show();
-              m_qmlEventMessagePanel->raise();
+            if (QObject *rootObject = m_qmlEventMessagePanel->rootObject()) {
+              rootObject->setProperty("panelMode", "dart");
             }
+
+            // 显示面板
+            const int displayToken =
+                m_qmlEventMessagePanel->property("displayToken").toInt() + 1;
+            m_qmlEventMessagePanel->setProperty("displayToken", displayToken);
+            m_qmlEventMessagePanel->show();
+            m_qmlEventMessagePanel->raise();
 
             // 飞镖命中自动切换图传界面（基于协议时间计时，不使用本地定时器）
             // 仅当「对方命中我方目标」时切换，己方命中对方目标时不切。
@@ -1029,29 +994,6 @@ void MainWindow::setupConnections() {
                   applyTacticalMode(false);
                   m_dartHitViewPending = true;
 
-                  // 英雄部署模式下被飞镖命中，显示工业相机而非图传
-                  {
-                    const RobotData *r = m_gameData->getCurrentRobot();
-                    const bool isHeroAndDeployed =
-                        r && r->type == ::RobotType::HERO &&
-                        m_gameData->deployModeStatus() ==
-                            1; // 协议值 1 表示已部署
-                    if (isHeroAndDeployed) {
-                      m_dartHitHeroDeployCamActive = true;
-                      if (m_videoBackground)
-                        m_videoBackground->hide();
-                      if (m_heroVideoWidget) {
-                        m_heroVideoWidget->setForceVisible(true);
-                        m_heroVideoWidget->setGeometry(
-                            m_centralWidget->rect());
-                        m_heroVideoWidget->show();
-                        m_heroVideoWidget->raise();
-                      }
-                      qInfo() << "[DartHit] HERO deploy mode: showing "
-                                 "industrial camera fullscreen";
-                    }
-                  }
-
                   qInfo() << "[DartHit] Switched to video feed, remaining="
                           << m_dartHitRemainingAtHit
                           << "targetId=" << m_dartHitTargetId
@@ -1075,7 +1017,7 @@ void MainWindow::setupConnections() {
             }
 
             //6s自动关闭面板（非战术模式下生效；战术模式下由命中视图逻辑接管）
-            if (!m_dartHitViewPending && !laserTargeted) {
+            if (!m_dartHitViewPending) {
               QTimer::singleShot(6000, this, [this, displayToken]() {
                 if (m_qmlEventMessagePanel &&
                     m_qmlEventMessagePanel->property("displayToken")
@@ -1087,44 +1029,6 @@ void MainWindow::setupConnections() {
           });
 
   // --- 网络调试日志 ---
-  connect(m_gameData, &GameData::airSupportStarted, this,
-          [this](bool isRedTeam) {
-            if (m_battleMessage) {
-              m_battleMessage->showAirSupportStarted(isRedTeam);
-            }
-          });
-  connect(m_gameData, &GameData::airSupportTargetingStateChanged, this,
-          [this](bool targeted) {
-            if (targeted) {
-              playSoundFromResourceFolder(
-                  QStringLiteral("air_support_laser_targeted.mp3"));
-            }
-
-            if (!m_qmlEventMessagePanel) {
-              return;
-            }
-
-            const int displayToken =
-                m_qmlEventMessagePanel->property("displayToken").toInt() + 1;
-            m_qmlEventMessagePanel->setProperty("displayToken", displayToken);
-
-            QObject *rootObject = m_qmlEventMessagePanel->rootObject();
-            if (targeted) {
-              if (rootObject) {
-                rootObject->setProperty("panelMode", "laserTargeted");
-              }
-              m_qmlEventMessagePanel->show();
-              m_qmlEventMessagePanel->raise();
-            } else if (!rootObject ||
-                       rootObject->property("panelMode").toString() ==
-                           QStringLiteral("laserTargeted")) {
-              m_qmlEventMessagePanel->hide();
-            }
-          });
-  connect(m_gameData, &GameData::airSupportCountered, this,
-          [this](const QString &soundSelector) {
-            playSecondarySound(event8CounteredSoundFile(soundSelector));
-          });
   connect(m_gameData, &GameData::dartGateOpened, this,
           [this](bool isRedTeam, bool isEnemyTeam) {
             if (m_battleMessage) {
@@ -2583,7 +2487,7 @@ void MainWindow::createCenterArea() {
       if (!m_heroVideoWidget || !m_gameData) {
         return;
       }
-      if (m_tacticalMode && !m_dartHitHeroDeployCamActive) {
+      if (m_tacticalMode) {
         m_heroVideoWidget->hide();
         return;
       }
@@ -2595,7 +2499,7 @@ void MainWindow::createCenterArea() {
       }
       // 战术指挥屏由 QML image provider 直接显示最新帧。不要同时刷新一个
       // 被压在 QML 页面下方的 QWidget，避免同一帧重复绘制。
-      if (m_tacticalMode && !m_dartHitHeroDeployCamActive) {
+      if (m_tacticalMode) {
         return;
       }
       m_heroVideoWidget->setFrame(m_gameData->heroFrame());
@@ -2895,31 +2799,7 @@ void MainWindow::createCenterArea() {
   m_exchangeHintBox->show();
   m_exchangeHintBox->stackUnder(m_exchangeHint);
   m_hKeyHint->raise();
-  updateExchangeHintText(m_exchangeQmlSource);
-
-  // 常驻 K/L 部署状态提示（按键逻辑在 QML 内实现）
-  if (!m_qmlDeployModePanel) {
-    m_qmlDeployModePanel = new QQuickWidget(this);
-    m_qmlDeployModePanel->setResizeMode(QQuickWidget::SizeRootObjectToView);
-    makeQQuickWidgetTransparent(m_qmlDeployModePanel);
-    m_qmlDeployModePanel->rootContext()->setContextProperty("gameData",
-                                                            m_gameData);
-
-    //将network注入到DeployModePanel中
-    if (m_networkManager) {
-      m_qmlDeployModePanel->rootContext()->setContextProperty("network",
-                                                              m_networkManager);
-    }
-    m_qmlDeployModePanel->setSource(QUrl("qrc:/qml/DeployModePanel.qml"));
-    if (m_qmlDeployModePanel->status() == QQuickWidget::Error) {
-      qWarning() << "DeployModePanel QML Load Errors:";
-      for (const auto &error : m_qmlDeployModePanel->errors()) {
-        qWarning() << "  " << error.toString();
-      }
-    }
-    m_qmlDeployModePanel->show();
-    ensureOverlayRaisedIfActive();
-  }
+  updateExchangeHintText();
 
   //面板大小自适应
   applyPanelResolutionScaling();
@@ -3303,12 +3183,6 @@ void MainWindow::checkDartHitViewSwitch() {
 
   // 若比赛阶段已离开战斗阶段（如进入结算），取消等待并切回战术模式
   if (stage != GameStage::BATTLE || m_dartHitRemainingAtHit < 0) {
-    // 恢复图传（若之前切换了工业相机）
-    if (m_dartHitHeroDeployCamActive) {
-      m_dartHitHeroDeployCamActive = false;
-      if (m_videoBackground)
-        m_videoBackground->show();
-    }
     applyTacticalMode(true);
     // 飞镖遮挡结束后固定切回纯地图战术页；常规战术指挥页仍可用 M 键进入。
     setTacticalLargeMapMode(true);
@@ -3331,12 +3205,6 @@ void MainWindow::checkDartHitViewSwitch() {
           m_dartHitRemainingAtHit, occlusionDuration, currentGameTime);
 
   if (remainingOcclusionSeconds <= 0) {
-    // 恢复图传（若之前切换了工业相机）
-    if (m_dartHitHeroDeployCamActive) {
-      m_dartHitHeroDeployCamActive = false;
-      if (m_videoBackground)
-        m_videoBackground->show();
-    }
     applyTacticalMode(true);
     // 固定遮挡时间结束后恢复纯地图战术页，M 键仍可切回原战术指挥页。
     setTacticalLargeMapMode(true);
@@ -3813,11 +3681,19 @@ void MainWindow::updateUI() {
  * @brief 更新当前选中机器人的详细面板 (增量更新)
  * @details 在机器人数据变化时调用
  */
-void MainWindow::updateExchangeHintText(const QString &robotType) {
-  if (!m_exchangeHint)
-    return;
+void MainWindow::updateExchangeHintText() {
+  const bool retiredRole = hasRetiredExchangeRole();
 
-  if (m_tacticalMode) {
+  if (retiredRole && m_qmlExchangePanel) {
+    safeQuickHide(m_qmlExchangePanel);
+    m_qmlExchangePanel->setEnabled(false);
+  }
+
+  if (!m_exchangeHint) {
+    return;
+  }
+
+  if (m_tacticalMode || !m_exchangeHintLoginActive || retiredRole) {
     m_exchangeHint->hide();
     if (m_hKeyHint) {
       m_hKeyHint->hide();
@@ -3825,44 +3701,12 @@ void MainWindow::updateExchangeHintText(const QString &robotType) {
     if (m_exchangeHintBox) {
       m_exchangeHintBox->hide();
     }
-    updateDeployModePanelGeometry();
     return;
   }
 
-  // 未登录时不显示任何 H 提示相关控件
-  if (!m_exchangeHintLoginActive) {
-    m_exchangeHint->hide();
-    if (m_hKeyHint) {
-      m_hKeyHint->hide();
-    }
-    if (m_exchangeHintBox) {
-      m_exchangeHintBox->hide();
-    }
-    updateDeployModePanelGeometry();
-    return;
-  }
-
-  // 判断面板是否打开
-  bool isPanelOpen = m_qmlExchangePanel && m_qmlExchangePanel->isVisible();
-  QString actionText = isPanelOpen ? "关闭" : "打开";
-
-  // 判断机器人类型
-  const QString effectiveRobotType =
-      robotType.isEmpty() ? m_selectedRobotTypeFromSettings : robotType;
-  const int baseRobotId = baseRobotIdFromSettingsType(effectiveRobotType);
-  bool isEngineer = baseRobotId == 2 ||
-                    m_exchangeQmlSource.contains("ExchangePanelEngineer.qml");
-  bool isAerial = baseRobotId == 6 ||
-                  m_exchangeQmlSource.contains("ExchangePanelAerial.qml");
-
-  bool isSpecialRobot = isEngineer || isAerial;
-  const bool canOpenRemoteExchange = canOpenRemoteExchangePanel();
-
-  // V1.3.0 RobotDynamicStatus 已直接上报 can_remote_heal / can_remote_ammo。
-  // 脱战只保留在协议侧或缺失数据时作为保护，不再由 UI 自行推导远程兑换许可。
-  if (!isSpecialRobot && !canOpenRemoteExchange) {
+  if (!canOpenRemoteExchangePanel()) {
     if (m_qmlExchangePanel) {
-      m_qmlExchangePanel->hide();
+      safeQuickHide(m_qmlExchangePanel);
       m_qmlExchangePanel->setEnabled(false);
     }
     const QString unavailableText = QStringLiteral("不满足远程兑换条件");
@@ -3875,49 +3719,26 @@ void MainWindow::updateExchangeHintText(const QString &robotType) {
     return;
   }
 
-  if (m_qmlExchangePanel) {
-    m_qmlExchangePanel->setEnabled(true);
-  }
+  const bool isPanelOpen =
+      m_qmlExchangePanel && m_qmlExchangePanel->isVisible();
 
-  QString text;
-  if (isEngineer) {
-    if (isPanelOpen) {
-      text.clear();
-    } else {
-      text = "按\"H\"选择兑换难度";
-    }
-  } else if (isAerial) {
-    text = QString("按\"H\"%1空中支援面板").arg(actionText);
-  } else {
-    text = QString("按\"H\"%1远程兑换面板").arg(actionText);
-  }
+  const QString text =
+      isPanelOpen ? QStringLiteral("按\"H\"关闭远程兑换面板")
+                  : QStringLiteral("按\"H\"打开远程兑换面板");
 
-  if (text.isEmpty()) {
-    m_exchangeHint->hide();
-    if (m_exchangeHintBox)
-      m_exchangeHintBox->hide();
-  } else {
-    if (m_exchangeHint->text() != text) {
-      m_exchangeHint->setText(text);
-    }
-    applyExchangeHintVisualState(false);
-    m_exchangeHint->show(); // 始终显示文字提示
+  if (m_exchangeHint->text() != text) {
+    m_exchangeHint->setText(text);
   }
+  applyExchangeHintVisualState(false);
+  m_exchangeHint->show();
 
-  // H 图标和外框随面板可见性切换
   if (m_hKeyHint) {
-    if (m_qmlExchangePanel && m_qmlExchangePanel->isVisible()) {
-      m_hKeyHint->hide();
-      if (m_exchangeHintBox)
-        m_exchangeHintBox->hide();
-    } else {
-      m_hKeyHint->show();
-      if (m_exchangeHintBox)
-        m_exchangeHintBox->show();
-    }
+    m_hKeyHint->setVisible(!isPanelOpen);
+  }
+  if (m_exchangeHintBox) {
+    m_exchangeHintBox->setVisible(!isPanelOpen);
   }
   updateExchangeHintOverlayGeometry();
-  updateDeployModePanelGeometry();
 }
 
 //是否可以打开远程面板
@@ -3933,6 +3754,12 @@ bool MainWindow::canOpenRemoteExchangePanel() const {
 
   return RM::ExchangeCommandPolicy::canOpenRemoteExchange(
       robot->canRemoteHeal, robot->canRemoteAmmo);
+}
+
+bool MainWindow::hasRetiredExchangeRole() const {
+  const int baseId =
+      baseRobotIdFromSettingsType(m_selectedRobotTypeFromSettings);
+  return baseId == 2 || baseId == 6;
 }
 
 //更新H按键提示的样式
@@ -4176,20 +4003,7 @@ void MainWindow::updateExchangePanelGeometry() {
     return;
   }
 
-  const bool isEngineer =
-      m_exchangeQmlSource.contains("ExchangePanelEngineer.qml");
-
-  // 工程面板使用全屏容器，QML 内部自行控制主卡片位置。
-  if (isEngineer) {
-    m_qmlExchangePanel->setMinimumSize(0, 0);
-    m_qmlExchangePanel->setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
-    m_qmlExchangePanel->setResizeMode(QQuickWidget::SizeRootObjectToView);
-    m_qmlExchangePanel->resize(width(), height());
-    m_qmlExchangePanel->move(0, 0);
-    return;
-  }
-
-  // 普通/空中面板按缩放尺寸贴底居中显示。
+  // 通用兑换面板贴底居中显示
   const QSize panelSize = getScaledPanelSize(300, 190);
   m_qmlExchangePanel->setFixedSize(panelSize);
   m_qmlExchangePanel->setResizeMode(QQuickWidget::SizeRootObjectToView);
@@ -4198,78 +4012,6 @@ void MainWindow::updateExchangePanelGeometry() {
   const int bottomMargin = qMax(8, qRound(10.0 * getPanelScaleFactor()));
   const int panelY = height() - panelSize.height() - bottomMargin;
   m_qmlExchangePanel->move(panelX, panelY);
-}
-
-//确定提示文字的位置
-int MainWindow::exchangePanelVisualTop() const {
-  if (!m_qmlExchangePanel) {
-    return 0;
-  }
-
-  const bool isEngineer =
-      m_exchangeQmlSource.contains("ExchangePanelEngineer.qml");
-  if (!isEngineer) {
-    return m_qmlExchangePanel->y();
-  }
-
-  int panelHeight = 370;
-  if (QObject *root = m_qmlExchangePanel->rootObject()) {
-    const QVariant h = root->property("mainpannelHeight");
-    if (h.isValid()) {
-      panelHeight = h.toInt();
-    }
-  }
-  return m_qmlExchangePanel->y() +
-         (m_qmlExchangePanel->height() - panelHeight) / 2;
-}
-
-
-// 处理工程机器人 L 键，避免快捷键冲突。
-bool MainWindow::tryHandleEngineerExitShortcut() {
-  if (!m_qmlExchangePanel || !m_qmlExchangePanel->isVisible()) {
-    return false;
-  }
-
-  if (!m_exchangeQmlSource.contains("ExchangePanelEngineer.qml")) {
-    return false;
-  }
-
-  QObject *rootObj = m_qmlExchangePanel->rootObject();
-  if (!rootObj) {
-    return false;
-  }
-
-  QVariant handled;
-  const bool invoked = QMetaObject::invokeMethod(
-      rootObj, "handleExitShortcut", Q_RETURN_ARG(QVariant, handled));
-  if (invoked) {
-    return handled.toBool();
-  }
-
-  return false;
-}
-
-bool MainWindow::tryHandleEngineerConfirmShortcut(QKeyEvent *event) {
-  if (!RM::InputHotkeyPolicy::isEngineerConfirmHotkey(event) ||
-      !m_qmlExchangePanel || !m_qmlExchangePanel->isVisible() ||
-      !m_exchangeQmlSource.contains("ExchangePanelEngineer.qml") ||
-      m_qmlExchangePanel->status() != QQuickWidget::Ready) {
-    return false;
-  }
-
-  QObject *rootObj = m_qmlExchangePanel->rootObject();
-  if (!rootObj || rootObj->property("viewState").toString() != "selection") {
-    return false;
-  }
-
-  const bool invoked =
-      QMetaObject::invokeMethod(rootObj, "confirmAssemblySelection");
-  qInfo() << "MainWindow: engineer assembly selection confirm"
-          << "key=" << event->key() << "invoked=" << invoked
-          << "difficulty=" << rootObj->property("selectedIndex").toInt()
-          << "maxDifficulty="
-          << rootObj->property("maximumDifficultyLevel").toInt();
-  return invoked;
 }
 
 void MainWindow::refreshHeroVideoStream() {
@@ -4309,11 +4051,6 @@ void MainWindow::applyTacticalMode(bool enabled) {
 
   // 用户手动切回战术模式时，取消飞镖命中视图等待
   if (enabled && m_dartHitViewPending) {
-    if (m_dartHitHeroDeployCamActive) {
-      m_dartHitHeroDeployCamActive = false;
-      if (m_videoBackground)
-        m_videoBackground->show();
-    }
     m_dartHitViewPending = false;
     m_dartHitRemainingAtHit = -1;
     m_dartHitTargetId = 0;
@@ -4361,7 +4098,6 @@ void MainWindow::applyTacticalMode(bool enabled) {
     setVisibleIfNeeded(m_battleMessage, false);
     setVisibleIfNeeded(m_helpOverlay, false);
     setVisibleIfNeeded(m_gameResultWidget, false);
-    setVisibleIfNeeded(m_qmlDeployModePanel, false);
     setVisibleIfNeeded(m_qmlExchangePanel, false);
     setVisibleIfNeeded(m_qmlSiloPanel, false);
     setVisibleIfNeeded(m_hKeyHint, false);
@@ -4377,7 +4113,7 @@ void MainWindow::applyTacticalMode(bool enabled) {
         m_gameData->getCurrentStage() == GameStage::SETTLEMENT) {
       setVisibleIfNeeded(m_gameResultWidget, true);
     }
-    updateExchangeHintText(m_selectedRobotTypeFromSettings);
+    updateExchangeHintText();
     updateSiloPanelVisibility();
   }
 
@@ -4419,7 +4155,6 @@ void MainWindow::applyTacticalMode(bool enabled) {
     if (m_tacticalMode != enabled) {
       return;
     }
-    updateDeployModePanelGeometry();
     scheduleOverlayLayerRestack();
   });
   if (m_tacticalMode && m_tacticalLoginButton) {
@@ -4498,15 +4233,6 @@ void MainWindow::updateHeroVideoWidgetGeometry() {
     return;
   }
 
-  // 英雄部署模式飞镖命中期间，保持工业相机全屏
-  if (m_dartHitHeroDeployCamActive) {
-    m_heroVideoWidget->setForceVisible(true);
-    m_heroVideoWidget->setGeometry(m_centralWidget->rect());
-    m_heroVideoWidget->show();
-    m_heroVideoWidget->raise();
-    return;
-  }
-
   if (m_tacticalMode) {
     m_heroVideoWidget->setForceVisible(false);
     m_heroVideoWidget->hide();
@@ -4530,43 +4256,6 @@ void MainWindow::updateHeroVideoWidgetGeometry() {
     m_heroVideoWidget->move(x, y);
     m_heroVideoWidget->raise();
   }
-}
-
-//处理空中支援中断快捷键
-bool MainWindow::tryHandleAerialAirSupportInterruptShortcut() {
-  return tryHandleAerialAirSupportShortcut(0);
-}
-
-bool MainWindow::tryHandleAerialAirSupportShortcut(int action) {
-  if (!m_qmlExchangePanel || !m_qmlExchangePanel->isVisible()) {
-    return false;
-  }
-
-  if (!m_exchangeQmlSource.contains("ExchangePanelAerial.qml",
-                                    Qt::CaseInsensitive)) {
-    return false;
-  }
-
-  QObject *rootObj = m_qmlExchangePanel->rootObject();
-  if (!rootObj) {
-    qWarning() << "MainWindow: Aerial exchange panel has no root object,"
-                  " cannot dispatch AirSupportCommand"
-               << "action=" << action;
-    return false;
-  }
-
-  const bool invoked = QMetaObject::invokeMethod(
-      rootObj, "actionSelected", Q_ARG(QVariant, QVariant(action)));
-  if (!invoked) {
-    qWarning() << "MainWindow: Failed to invoke aerial actionSelected,"
-                  " AirSupportCommand was not dispatched"
-               << "action=" << action;
-    return false;
-  }
-
-  qInfo() << "MainWindow: Dispatched aerial shortcut to QML"
-          << "action=" << action;
-  return true;
 }
 
 bool MainWindow::tryHandleRuneHoldShortcut() {
@@ -4624,69 +4313,6 @@ void MainWindow::endRuneHoldShortcut() {
   updateRunePanelVisibility();
 }
 
-bool MainWindow::shouldShowDeployModePanel() const {
-  if (!m_qmlDeployModePanel) {
-    return false;
-  }
-
-  // 战术指挥屏是全屏 QML 页面，正式主界面的 H/K 部署 overlay
-  // 不能叠到战术面板上，否则会遮挡底部战术分析标题。
-  if (m_tacticalMode) {
-    return false;
-  }
-
-  // H 兑换面板打开时，部署提示面板强制隐藏
-  if (m_qmlExchangePanel && m_qmlExchangePanel->isVisible()) {
-    return false;
-  }
-
-  const bool isHeroSelected =
-      baseRobotIdFromSettingsType(m_selectedRobotTypeFromSettings) == 1 ||
-      m_selectedRobotTypeFromSettings.contains("Hero", Qt::CaseInsensitive);
-  return isHeroSelected;
-}
-
-void MainWindow::updateDeployModePanelGeometry() {
-  if (!m_qmlDeployModePanel) {
-    return;
-  }
-
-  const double scale = getPanelScaleFactor();
-  const QSize panelSize = getScaledPanelSize(200, 96);
-  if (m_qmlDeployModePanel->size() != panelSize) {
-    m_qmlDeployModePanel->setFixedSize(panelSize);
-  }
-
-  if (QObject *rootObj = m_qmlDeployModePanel->rootObject()) {
-    rootObj->setProperty("shortcutsEnabled", shouldShowDeployModePanel());
-  }
-
-  if (!shouldShowDeployModePanel()) {
-    m_qmlDeployModePanel->hide();
-    return;
-  }
-
-  if (!m_qmlDeployModePanel->isVisible()) {
-    m_qmlDeployModePanel->show();
-  }
-
-  const int panelX = (width() - m_qmlDeployModePanel->width()) / 2;
-  const int spacing = qMax(6, qRound(8.0 * scale));
-  int panelY = height() - m_qmlDeployModePanel->height() - qMax(110, qRound(130.0 * scale));
-
-  // 优先贴在 H 键提示上方；如果 H 键隐藏，则贴在文字提示上方。
-  if (m_hKeyHint && m_hKeyHint->isVisible()) {
-    panelY = m_hKeyHint->y() - m_qmlDeployModePanel->height() - spacing;
-  } else if (m_exchangeHint && m_exchangeHint->isVisible()) {
-    panelY = m_exchangeHint->y() - m_qmlDeployModePanel->height() -
-             qMax(36, qRound(44.0 * scale));
-  }
-
-  panelY = qMax(4, panelY);
-  m_qmlDeployModePanel->move(panelX, panelY);
-  ensureOverlayRaisedIfActive();
-}
-
 void MainWindow::updateCurrentRobotPanel() {
   if (!m_gameData)
     return;
@@ -4739,7 +4365,6 @@ void MainWindow::updateCurrentRobotPanel() {
   syncSettingsPanelState();
 
   // 机器人切换后立即刷新部署提示可见性（仅英雄显示）
-  updateDeployModePanelGeometry();
   updateRunePanelVisibility();
 }
 
@@ -4862,47 +4487,21 @@ QString MainWindow::settingsRobotTypeLabel(quint8 robotId) const {
 
 void MainWindow::applySettingsRobotSelection(const QString &robotType,
                                              quint8 robotId) {
+  m_selectedRobotTypeFromSettings = robotType;
+
   if (m_gameData) {
     m_gameData->setMyRobotId(robotId);
   }
 
-  m_selectedRobotTypeFromSettings = robotType;
-  const int baseRobotId = baseRobotIdFromSettingsType(robotType);
-  QString nextExchangeQmlSource;
-  if (baseRobotId == 2) {
-    nextExchangeQmlSource = "qrc:/qml/ExchangePanelEngineer.qml";
-  } else if (baseRobotId == 6) {
-    nextExchangeQmlSource = "qrc:/qml/ExchangePanelAerial.qml";
-  } else {
-    nextExchangeQmlSource = "qrc:/qml/ExchangePanel.qml";
-  }
-
-  const bool exchangePanelSourceChanged = (m_exchangeQmlSource != nextExchangeQmlSource);
-  m_exchangeQmlSource = nextExchangeQmlSource;
-
   if (m_qmlExchangePanel) {
-    if (exchangePanelSourceChanged) {
-      m_qmlExchangePanel->setSource(QUrl(m_exchangeQmlSource));
-    }
-    if (m_qmlExchangePanel->rootObject()) {
-      QObject *rootObj = m_qmlExchangePanel->rootObject();
+    if (QObject *rootObj = m_qmlExchangePanel->rootObject()) {
       rootObj->setProperty("selectedRobotType", robotType);
-      connectIfQmlSignalExists(rootObj, "commonCommandRequested(int,int)",
-                               this,
-                               "onCommonCommandRequested(int,int)");
-      connectIfQmlSignalExists(rootObj, "exchangeRequested(int)", this,
-                               "onExchangeRequested(int)");
-      connectIfQmlSignalExists(rootObj, "exchangeValue(int,int)", this,
-                               "onEngineerExchangeValue(int,int)");
-      connectIfQmlSignalExists(rootObj, "ammoExchangeSucceeded(int)", this,
-                               "onEngineerAmmoExchangeSucceeded(int)");
     }
   }
 
   updateSiloPanelVisibility();
-
   updateCurrentRobotPanel();
-  updateExchangeHintText(robotType);
+  updateExchangeHintText();
   syncSettingsPanelState();
 }
 
@@ -5751,10 +5350,6 @@ void MainWindow::applyPanelResolutionScaling() {
     setQmlRootScale(m_qmlDamagePanel, scale);
   }
 
-  if (m_qmlDeployModePanel) {
-    updateDeployModePanelGeometry();
-  }
-
   if (m_qmlExchangePanel) {
     updateExchangePanelGeometry();
   }
@@ -5804,8 +5399,6 @@ void MainWindow::applyPanelResolutionScaling() {
     m_qmlDamagePanel->move(leftMargin,
                            (height() - m_qmlDamagePanel->height()) / 2);
   }
-  if (m_qmlDeployModePanel)
-    updateDeployModePanelGeometry();
   if (m_qmlExchangePanel && m_qmlExchangePanel->isVisible()) {
     updateExchangePanelGeometry();
   }
@@ -5815,7 +5408,7 @@ void MainWindow::applyPanelResolutionScaling() {
   }
   updateHeroVideoWidgetGeometry();
 
-  updateExchangeHintText(m_exchangeQmlSource);
+  updateExchangeHintText();
 }
 
 // 设置按键面板
@@ -6640,29 +6233,6 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event) {
         !isInputEventFromClientWindow(obj)) {
       return QMainWindow::eventFilter(obj, event);
     }
-    if (RM::InputHotkeyPolicy::isEngineerConfirmHotkey(keyEvent) &&
-        m_qmlExchangePanel && m_qmlExchangePanel->isVisible() &&
-        m_exchangeQmlSource.contains("ExchangePanelEngineer.qml")) {
-      event->accept();
-      return true;
-    }
-    if (!keyEvent->isAutoRepeat() &&
-        keyEvent->modifiers() == Qt::NoModifier &&
-        keyEvent->key() == Qt::Key_N &&
-        m_qmlExchangePanel && m_qmlExchangePanel->isVisible() &&
-        m_exchangeQmlSource.contains("ExchangePanelAerial.qml",
-                                     Qt::CaseInsensitive)) {
-      event->accept();
-      return true;
-    }
-    if ((keyEvent->modifiers() & Qt::ControlModifier) &&
-        (keyEvent->key() == Qt::Key_1 || keyEvent->key() == Qt::Key_2) &&
-        m_qmlExchangePanel && m_qmlExchangePanel->isVisible() &&
-        m_exchangeQmlSource.contains("ExchangePanelAerial.qml",
-                                     Qt::CaseInsensitive)) {
-      event->accept();
-      return true;
-    }
     if (!hasBlockedModifiers(keyEvent->modifiers()) &&
         (RM::InputHotkeyPolicy::isGlobalPanelHotkey(keyEvent->key()) ||
          RM::InputHotkeyPolicy::isDamagePanelHotkey(keyEvent))) {
@@ -6677,13 +6247,6 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event) {
     if (m_tacticalMode && isTacticalLayoutSwitchShortcut(keyEvent)) {
       event->accept();
       return true;
-    }
-    if (keyEvent->key() == Qt::Key_L &&
-        !(keyEvent->modifiers() & Qt::ControlModifier)) {
-      if (tryHandleEngineerExitShortcut()) {
-        event->accept();
-        return true;
-      }
     }
     if (canUseKeyboardMouseControl() && !isKeyboardMouseControlBlocked() &&
         !(keyEvent->modifiers() & (Qt::AltModifier | Qt::MetaModifier)) &&
@@ -6702,33 +6265,12 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event) {
         !isInputEventFromClientWindow(obj)) {
       return QMainWindow::eventFilter(obj, event);
     }
-    if (tryHandleEngineerConfirmShortcut(keyEvent)) {
-      event->accept();
-      return true;
-    }
     if (tryHandleRespawnShortcut(keyEvent)) {
       event->accept();
       return true;
     }
     if (!keyEvent->isAutoRepeat() &&
-        keyEvent->modifiers() == Qt::NoModifier &&
-        keyEvent->key() == Qt::Key_N &&
-        tryHandleAerialAirSupportInterruptShortcut()) {
-      event->accept();
-      return true;
-    }
-    if (!keyEvent->isAutoRepeat() &&
         (keyEvent->modifiers() & Qt::ControlModifier)) {
-      if (keyEvent->key() == Qt::Key_1 &&
-          tryHandleAerialAirSupportShortcut(1)) {
-        event->accept();
-        return true;
-      }
-      if (keyEvent->key() == Qt::Key_2 &&
-          tryHandleAerialAirSupportShortcut(2)) {
-        event->accept();
-        return true;
-      }
       if (keyEvent->key() == Qt::Key_T) {
         keyPressEvent(keyEvent);
         event->accept();
@@ -6803,15 +6345,6 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event) {
       tryHandleSiloOpenShortcut(keyEvent);
       event->accept();
       return true;
-    }
-
-    //处理L按键
-    if (keyEvent->key() == Qt::Key_L &&
-        !(keyEvent->modifiers() & Qt::ControlModifier)) {
-      if (tryHandleEngineerExitShortcut()) {
-        event->accept();
-        return true;
-      }
     }
 
   } else if (event->type() == QEvent::KeyRelease) {
@@ -7327,9 +6860,10 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
       } else if (testMode == 1) {
         qDebug() << "Simulating Referee Warning: Yellow Card";
         robomaster::RefereeWarningData data;
-        data.set_level(2); // 黄牌
+        data.set_level(1); // PenaltyInfo: 单机黄牌
         data.set_offending_robot_id(1);
         data.set_count(1);
+        data.set_total_penalty_num(1);
         data.set_source("TEST");
         data.set_timestamp(QDateTime::currentMSecsSinceEpoch());
         emit m_gameData->updateRefereeWarning(data);
@@ -7380,7 +6914,6 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
           m_battleMessage->showBaseStatusChange(false, 2);
       }
     } else {
-      //  K 交由 QML 内部署逻辑处理（长按进入部署）
       QMainWindow::keyPressEvent(event);
       return;
     }
@@ -7388,17 +6921,13 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
 
   case Qt::Key_L: {
     if (!(event->modifiers() & Qt::ControlModifier)) {
-      // 1) 工程机器人：L键工程推出矿石
-      if (tryHandleEngineerExitShortcut()) {
-        break;
-      }
 
-      // 2) 空中机器人：L 键触发飞镖发射
+      // L 键触发飞镖面板操作
       if (invokeSiloMethod("requestFire")) {
         break;
       }
 
-      // 3) 其他情况
+      // 其他情况
       QMainWindow::keyPressEvent(event);
       return;
     }
@@ -7485,6 +7014,7 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
 
       if (!triggerPenalty) {
         // 手动重置处罚状态
+        robot->speedLockDeadline = QDeadlineTimer::Forever;
         robot->speedLockState = SpeedLockState::Normal;
         robot->speedLockSeconds = 0;
       }
@@ -7504,30 +7034,20 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
   } break;
 
   case Qt::Key_H: {
-    if (m_tacticalMode) {
+    if (m_tacticalMode || !m_exchangeHintLoginActive) {
       if (m_qmlExchangePanel) {
         safeQuickHide(m_qmlExchangePanel);
       }
-      updateExchangeHintText(m_selectedRobotTypeFromSettings);
+      updateExchangeHintText();
       break;
     }
 
-    if (!m_exchangeHintLoginActive) {
-      if (m_qmlExchangePanel) {
-        safeQuickHide(m_qmlExchangePanel);
-      }
-      updateExchangeHintText(m_selectedRobotTypeFromSettings);
-      break;
-    }
-
-    bool isEngineer = m_exchangeQmlSource.contains("ExchangePanelEngineer.qml");
-    bool isAerial = m_exchangeQmlSource.contains("ExchangePanelAerial.qml");
-    if (!isEngineer && !isAerial && !canOpenRemoteExchangePanel()) {
+    if (hasRetiredExchangeRole() || !canOpenRemoteExchangePanel()) {
       if (m_qmlExchangePanel) {
         safeQuickHide(m_qmlExchangePanel);
         m_qmlExchangePanel->setEnabled(false);
       }
-      updateExchangeHintText(m_exchangeQmlSource);
+      updateExchangeHintText();
       break;
     }
 
@@ -7549,49 +7069,27 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
         m_qmlExchangePanel->rootContext()->setContextProperty("network",
                                                               m_networkManager);
       }
-      m_qmlExchangePanel->setSource(QUrl(m_exchangeQmlSource));
+      m_qmlExchangePanel->setSource(QUrl(QStringLiteral("qrc:/qml/ExchangePanel.qml")));
       if (QObject *rootObj = m_qmlExchangePanel->rootObject()) {
         rootObj->setProperty("selectedRobotType", m_selectedRobotTypeFromSettings);
         connectIfQmlSignalExists(rootObj, "commonCommandRequested(int,int)",
-                                 this,
-                                 "onCommonCommandRequested(int,int)");
-        connectIfQmlSignalExists(rootObj, "exchangeRequested(int)", this,
-                                 "onExchangeRequested(int)");
-        connectIfQmlSignalExists(rootObj, "exchangeValue(int,int)", this,
-                                 "onEngineerExchangeValue(int,int)");
-        connectIfQmlSignalExists(rootObj, "ammoExchangeSucceeded(int)", this,
-                                 "onEngineerAmmoExchangeSucceeded(int)");
+                           this, "onCommonCommandRequested(int,int)");
       }
-
     }
     updateExchangePanelGeometry();
 
     if (isQuickPanelEffectivelyVisible(m_qmlExchangePanel)) {
-      if (isEngineer) {
-        if (QObject *rootObj = m_qmlExchangePanel->rootObject()) {
-          QMetaObject::invokeMethod(rootObj, "closeAllPopups");
-        }
-      }
       safeQuickHide(m_qmlExchangePanel);
-      if (m_hKeyHint)
-        m_hKeyHint->show();
-      if (m_exchangeHintBox)
-        m_exchangeHintBox->show();
     } else {
       safeQuickShow(m_qmlExchangePanel);
       m_qmlExchangePanel->raise();
       ensureOverlayRaisedIfActive();
       m_qmlExchangePanel->setFocusPolicy(Qt::StrongFocus);
       m_qmlExchangePanel->setFocus(Qt::ShortcutFocusReason);
-      if (m_exchangeHint)
-        m_exchangeHint->hide();
-      if (m_hKeyHint)
-        m_hKeyHint->hide();
-      if (m_exchangeHintBox)
-        m_exchangeHintBox->hide();
     }
-    updateExchangeHintText("");
-  } break;
+
+    updateExchangeHintText();
+  }break;
 
   case Qt::Key_R:
     // Ctrl+R 测试显示比赛结果
@@ -7671,9 +7169,7 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
     if (siloIsConfirming() && invokeSiloMethod("cancelConfirm")) {
       break;
     }
-    if (tryHandleAerialAirSupportInterruptShortcut()) {
-      break;
-    }
+
     // 切换脱战状态 isOutOfCombat
     if (m_gameData) {
       m_gameData->toggleCurrentRobotOutOfCombat();
@@ -7958,7 +7454,6 @@ void MainWindow::resizeEvent(QResizeEvent *event) {
                              (height() - m_qmlSettingsPanel->height()) / 2);
   }
   ensureInteractivePanelsRaisedIfVisible();
-  updateDeployModePanelGeometry();
 }
 
 /**
@@ -7975,7 +7470,7 @@ void MainWindow::onSettingsLoginRequested(const QString &robotType) {
 #ifdef RM_HAS_MQTT
   restartMqttForRobotType(robotType);
 #endif
-  updateExchangeHintText(robotType);
+  updateExchangeHintText();
 }
 
 void MainWindow::onCommonCommandRequested(int commandType, int param) {
@@ -8004,7 +7499,7 @@ void MainWindow::onSettingsLogoutRequested() {
     m_qmlExchangePanel->hide();
   }
   syncSettingsPanelState();
-  updateExchangeHintText(QString());
+  updateExchangeHintText();
 }
 
 
@@ -8071,14 +7566,8 @@ void MainWindow::onSimulatorDataReceived(PacketType type,
       referee_warning_t warning_raw;
       memcpy(&warning_raw, data.data(), sizeof(referee_warning_t));
 
-      robomaster::RefereeWarningData warning;
-      warning.set_level(warning_raw.level);
-      warning.set_offending_robot_id(warning_raw.offending_robot_id);
-      warning.set_count(warning_raw.count);
-      warning.set_source("SIMULATOR");
-      warning.set_timestamp(QDateTime::currentMSecsSinceEpoch());
-
-      m_gameData->updateRefereeWarning(warning);
+      m_gameData->updateRefereeWarning(
+          Protocol::decodeRefereeWarning(warning_raw, "SIMULATOR"));
     }
     break;
   }

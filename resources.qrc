@@ -276,7 +276,6 @@
         <file alias="42.png">resources/images/panel/42.png</file>
         <file alias="setting_arrow.png">resources/images/panel/setting_arrow.png</file>
         <file alias="blood.png">resources/images/panel/skillup_icon_blood.png</file>
-        <file alias="ic_gold_2x.png">resources/images/panel/ic_gold_2x.png</file>
         <file alias="msg_bg.png">resources/images/panel/Tips_bg_2x.png</file>
         <file alias="red_rune.png">resources/images/panel/map_island_red.png</file>
         <file alias="blue_rune.png">resources/images/panel/map_island_blue.png</file>

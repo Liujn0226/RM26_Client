@@ -88,15 +88,15 @@ private slots:
     QTest::addColumn<int>("robotId");
 
     QTest::newRow("1-red-hero") << static_cast<int>(Qt::Key_1) << 1;
-    QTest::newRow("2-red-engineer") << static_cast<int>(Qt::Key_2) << 2;
+    QTest::newRow("2-red-engineer") << static_cast<int>(Qt::Key_2) << 0;
     QTest::newRow("3-red-standard") << static_cast<int>(Qt::Key_3) << 3;
     QTest::newRow("4-red-standard") << static_cast<int>(Qt::Key_4) << 4;
-    QTest::newRow("5-red-aerial") << static_cast<int>(Qt::Key_5) << 6;
+    QTest::newRow("5-red-aerial") << static_cast<int>(Qt::Key_5) << 0;
     QTest::newRow("6-blue-hero") << static_cast<int>(Qt::Key_6) << 101;
-    QTest::newRow("7-blue-engineer") << static_cast<int>(Qt::Key_7) << 102;
+    QTest::newRow("7-blue-engineer") << static_cast<int>(Qt::Key_7) << 0;
     QTest::newRow("8-blue-standard") << static_cast<int>(Qt::Key_8) << 103;
     QTest::newRow("9-blue-standard") << static_cast<int>(Qt::Key_9) << 104;
-    QTest::newRow("0-blue-aerial") << static_cast<int>(Qt::Key_0) << 106;
+    QTest::newRow("0-blue-aerial") << static_cast<int>(Qt::Key_0) << 0;
   }
 
   void testSettingsRobotShortcutMapping() {
@@ -169,23 +169,6 @@ private slots:
         &repeatedReturn, true, false));
     QVERIFY(!RM::InputHotkeyPolicy::shouldCaptureSettingsPanelShortcut(
         nullptr, true, true));
-  }
-
-  void testEngineerConfirmHotkeys() {
-    QKeyEvent returnEvent(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
-    QKeyEvent keypadEnterEvent(QEvent::KeyPress, Qt::Key_Enter, Qt::NoModifier);
-    QKeyEvent modifiedEvent(QEvent::KeyPress, Qt::Key_Return,
-                            Qt::ControlModifier);
-    QKeyEvent autoRepeatEvent(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier,
-                              QString(), true);
-    QKeyEvent otherEvent(QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier);
-
-    QVERIFY(RM::InputHotkeyPolicy::isEngineerConfirmHotkey(&returnEvent));
-    QVERIFY(RM::InputHotkeyPolicy::isEngineerConfirmHotkey(&keypadEnterEvent));
-    QVERIFY(!RM::InputHotkeyPolicy::isEngineerConfirmHotkey(&modifiedEvent));
-    QVERIFY(!RM::InputHotkeyPolicy::isEngineerConfirmHotkey(&autoRepeatEvent));
-    QVERIFY(!RM::InputHotkeyPolicy::isEngineerConfirmHotkey(&otherEvent));
-    QVERIFY(!RM::InputHotkeyPolicy::isEngineerConfirmHotkey(nullptr));
   }
 
   void testKeyboardMouseControlRequiresOperationScreen() {

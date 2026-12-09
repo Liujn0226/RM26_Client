@@ -139,7 +139,8 @@ udp_sender = None
 enable_udp_sender = args.enable_udp_sender or not mqtt_started
 if enable_udp_sender:
     udp_sender = UDPSender(
-        state_manager, host=args.target_ip, current_robot_id=args.current_robot_id
+        state_manager, host=args.target_ip, current_robot_id=args.current_robot_id,
+        send_warnings=not mqtt_started,
     )
     if not mqtt_started and not args.enable_udp_sender:
         print("UDP Sender: MQTT unavailable, fallback enabled on port 3333")
@@ -453,9 +454,6 @@ async def referee_command(sid, data):
     elif cmd == "referee_warning":
         # 裁判警告（黄牌/红牌/双方黄牌）
         state_manager.issue_referee_warning(data.get("level", 2), data.get("robot_id"))
-        if mqtt_publisher:
-            # 触发式发送 PenaltyInfo，立即通知客户端
-            mqtt_publisher.publish_pending_warnings()
     elif cmd == "set_robot_detail":
         # 设置机器人详细状态（等级、热量、功率、射速）
         state_manager.set_robot_detail(

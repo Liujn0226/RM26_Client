@@ -278,13 +278,6 @@ public:
   Q_INVOKABLE void sendAssemblyCommand(int operation, int difficulty);
 
   /**
-   * @brief 发送空中支援指令 AirSupportCommand（供 QML 调用）
-   * @param commandId 指令类型（0=中断/结束空中支援，1=免费呼叫，2=花费金币呼叫）
-   * @note 协议频率限制为 1Hz，本方法内置 1Hz 限频保护。
-   */
-  Q_INVOKABLE bool sendAirSupportCommand(int commandId);
-
-  /**
    * @brief 发送机器人性能体系选择指令 RobotPerformanceSelectionCommand
    * @param shooter 射击性能选择
    * @param chassis 底盘性能选择
@@ -292,13 +285,6 @@ public:
    * @note 官方 V1.3.0 协议，Topic: "RobotPerformanceSelectionCommand"
    */
   Q_INVOKABLE void sendRobotPerformanceSelection(uint32_t shooter, uint32_t chassis, uint32_t sentryControl);
-
-  /**
-   * @brief 发送英雄部署模式指令 HeroDeployModeEventCommand
-   * @param mode 部署模式
-   * @note 官方 V1.3.0 协议，Topic: "HeroDeployModeEventCommand"
-   */
-  Q_INVOKABLE void sendHeroDeployMode(uint32_t mode);
 
   /**
    * @brief 发送能量机关激活指令 RuneActivateCommand
@@ -423,7 +409,6 @@ private:
 
   qint64 m_lastCommonCommandSentMs = 0;  ///< CommonCommand 最近发送时间戳（ms）
   qint64 m_lastAssemblyCommandSentMs = 0; ///< AssemblyCommand 最近发送时间戳（ms）
-  qint64 m_lastAirSupportCommandSentMs = 0; ///< AirSupportCommand 最近发送时间戳（ms）
   qint64 m_lastMapClickInfoSentMs = 0; ///< MapClickInfoNotify 最近发送时间戳（ms）
   qint64 m_lastKeyboardMouseControlAttemptMs = 0; ///< KeyboardMouseControl 最近尝试发送时间戳（ms）
   qint64 m_lastKeyboardMouseControlSentMs = 0; ///< KeyboardMouseControl 最近成功发布排队时间戳（ms）

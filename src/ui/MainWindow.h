@@ -274,10 +274,7 @@ private:
   // --- 辅助方法 ---
   void updateUI();                // 更新所有UI组件 (已弃用，保留兼容)
   void updateCurrentRobotPanel(); // 更新当前选中机器人的详细面板
-  bool shouldShowDeployModePanel() const; // 仅英雄且非 H 面板打开时显示部署模式
   void updateExchangePanelGeometry(); // 更新 H 兑换面板的位置与尺寸
-  int exchangePanelVisualTop() const; // 获取兑换面板可视顶部（用于提示文字定位）
-  void updateDeployModePanelGeometry(); // 更新 K/L 部署提示面板位置
   void updateOfficialEventPopupGeometry(); // 更新官方事件弹窗位置
   void updateTacticalTimedEventPopupGeometry(); // 更新战术定时事件弹窗位置
   void updateTacticalTimedEventPopupState(); // 同步战术定时事件弹窗显示状态
@@ -290,26 +287,23 @@ private:
   QWidget *topInteractivePanel() const; // 当前最应该保持可交互的浮层
   bool shouldCaptureSettingsPanelShortcut(QKeyEvent *event) const;
   bool tryHandleSettingsPanelShortcut(QKeyEvent *event);
-  bool tryHandleEngineerExitShortcut(); // 统一处理 engineer 的 L 退出逻辑
-  bool tryHandleEngineerConfirmShortcut(QKeyEvent *event);
   void refreshHeroVideoStream();
   void checkDartHitViewSwitch(); // 检查飞镖命中视图切回时机（基于协议时间）
 
 
-  bool tryHandleAerialAirSupportInterruptShortcut(); // 空中机器人 N 键中断空中支援
-  bool tryHandleAerialAirSupportShortcut(int action); // 空中机器人 Ctrl+1/2 空中支援
   void updateRunePanelVisibility(); // 根据比赛阶段与机器人类型同步能量机关面板可见性
   bool tryHandleRuneHoldShortcut(); // 步兵长按 F 显示并触发大能量机关交互
   bool tryHandleSiloOpenShortcut(QKeyEvent *event); // F 上报后同步进入飞镖二次确认
   void endRuneHoldShortcut();       // F 松开后结束大能量机关交互显示
   bool canOpenRemoteExchangePanel() const; // 普通远程兑换面板是否满足协议许可
+  bool hasRetiredExchangeRole() const; // 判断当前机器人是不是工程2号或空中6号
   void applyStyles();             // 应用全局样式表
   void ensureOverlayRaisedIfActive(); // 如果有激活弹窗则确保 Overlay 置顶
   void ensureGameResultRaisedIfVisible(); // 结算面板可见时保持最上层
   void updateGameResultWidgetGeometry(); // 结算面板与 MainWindow 同层时统一维护居中
   void setupTimer();              // 初始化定时器
   void setupFonts();              // 初始化字体
-  void updateExchangeHintText(const QString &robotType);
+  void updateExchangeHintText();
   void applyExchangeHintVisualState(bool unavailable);
   void updateExchangeHintOverlayGeometry();
   void syncSettingsPanelState();
@@ -467,7 +461,6 @@ private:
   QQuickWidget *m_qmlExchangePanel = nullptr;  // [H] 兑换商店面板
   QQuickWidget *m_qmlAmmoSupply17Panel = nullptr;  // [O] 买17mm弹面板
   QQuickWidget *m_qmlAmmoSupply42Panel = nullptr;  // [I] 买42mm弹面板
-  QQuickWidget *m_qmlDeployModePanel = nullptr; // K/L 部署提示面板
   QQuickWidget *m_qmlSiloPanel = nullptr; // 飞镖操控面板 (QML)
   QQuickWidget *m_qmlGunnerOverlay = nullptr; // 云台手副屏自定义数据叠加层 (QML)
   QQuickWidget *m_qmlTacticalPage = nullptr;   // 战术指挥屏 (QML)
@@ -476,7 +469,6 @@ private:
   bool m_tacticalMode = false;                  // 是否处于指挥屏模式
   bool m_tacticalLargeMapMode = false;          // 战术屏全屏地图子状态
   QQuickWidget *m_qmlRunePanel = nullptr; // 大能量机关交互面板 (QML)
-  QString m_exchangeQmlSource;
   QString m_selectedRobotTypeFromSettings =
       QStringLiteral("R3 - Standard"); // SettingsPanel 最近一次选择的机器人类型
 
@@ -548,7 +540,6 @@ private:
   int m_dartHitTargetId = 0;             // 命中目标 ID，用于查询遮挡时长
   int m_dartHitOcclusionDurationSec = 0; // 本次命中的遮挡时长（按规则和命中序号计算）
   int m_dartHitDisplayToken = 0;         // 面板显示令牌 (用于去重)
-  bool m_dartHitHeroDeployCamActive = false;  // 英雄部署模式下飞镖命中全屏显示工业相机
   bool m_secondaryPlayedAtFive = false;        // BATTLE 阶段剩余5s播放标记
 
   // --- 比赛状态数据 ---

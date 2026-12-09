@@ -38,6 +38,20 @@ private slots:
     QCOMPARE(parsedMsg.robot_status().max_hp(), 200);
   }
 
+  void testRawRefereeWarningNormalizesYellowCards() {
+    robomaster::RoboMasterMessage parsed;
+    // 简化帧头为命令 0x0104、负载长度 3，后接等级、机器人 ID、次数。
+    QVERIFY(Protocol::parsePacket(QByteArray::fromHex("04010300020203"), parsed));
+    QCOMPARE(parsed.referee_warning().level(), 1u);
+    QCOMPARE(parsed.referee_warning().offending_robot_id(), 2u);
+    QCOMPARE(parsed.referee_warning().total_penalty_num(), 3u);
+    QCOMPARE(parsed.referee_warning().penalty_effect_sec(), 0u);
+
+    QVERIFY(Protocol::parsePacket(QByteArray::fromHex("04010300010001"), parsed));
+    QCOMPARE(parsed.referee_warning().level(), 2u);
+    QCOMPARE(parsed.referee_warning().offending_robot_id(), 0u);
+  }
+
   /**
    * @brief 测试无效数据解析
    */

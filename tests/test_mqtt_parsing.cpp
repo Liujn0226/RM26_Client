@@ -49,8 +49,6 @@ void TestMqttParsing::testMqttParsing() {
   QSignalSpy spyRespawn(&gd, &GameData::robotRespawnStatusUpdated);
   QSignalSpy spyModuleStatus(&gd, &GameData::moduleStatusUpdated);
   QSignalSpy spySentryPath(&gd, &GameData::sentryPathUpdated);
-  QSignalSpy spyAirSupport(&gd, &GameData::airSupportStatusUpdated);
-  QSignalSpy spyDeploy(&gd, &GameData::deployModeStatusChanged);
   QSignalSpy spySilo(&gd, &GameData::siloStatusChanged);
   QSignalSpy spyNmDataReceived(&nm, &NetworkManager::dataReceived);
 
@@ -334,34 +332,6 @@ void TestMqttParsing::testMqttParsing() {
     QCOMPARE(spySentryPath.count(), before + 1);
   }
 
-  // 18) AirSupportStatusSync：更新空中支援状态
-  {
-    robomaster::AirSupportStatusSync msg;
-    msg.set_airsupport_status(1);
-    msg.set_left_time(30);
-    msg.set_cost_coins(5);
-    msg.set_is_being_targeted(1);
-    msg.set_shooter_status(1);
-
-    int before = spyAirSupport.count();
-    sendAndPrint(QStringLiteral("AirSupportStatusSync"), msg);
-    QVERIFY(spyAirSupport.wait(200));
-    QCOMPARE(spyAirSupport.count(), before + 1);
-    QCOMPARE(gd.airSupportIsBeingTargeted(), 1);
-    QCOMPARE(gd.airSupportShooterStatus(), 1);
-  }
-
-  // 19) DeployModeStatusSync：更新部署模式状态
-  {
-    robomaster::DeployModeStatusSync msg;
-    msg.set_status(2);
-
-    int before = spyDeploy.count();
-    sendAndPrint(QStringLiteral("DeployModeStatusSync"), msg);
-    QVERIFY(spyDeploy.wait(200));
-    QCOMPARE(spyDeploy.count(), before + 1);
-  }
-
   // 20) Event：经 processProtocolData 分发，至少应发出 dataChanged
   {
     robomaster::Event msg;
@@ -604,14 +574,6 @@ void TestMqttParsing::testMqttParsing() {
     QVERIFY(true);
   }
 
-  // HeroDeployModeEventCommand
-  {
-    robomaster::HeroDeployModeEventCommand msg;
-    msg.set_mode(1);
-    sendAndPrint(QStringLiteral("HeroDeployModeEventCommand"), msg);
-    QVERIFY(true);
-  }
-
   // RuneActivateCommand
   {
     robomaster::RuneActivateCommand msg;
@@ -635,14 +597,6 @@ void TestMqttParsing::testMqttParsing() {
     msg.set_command_id(1);
     msg.set_result_code(0);
     sendAndPrint(QStringLiteral("SentryCtrlResult"), msg);
-    QVERIFY(true);
-  }
-
-  // AirSupportCommand
-  {
-    robomaster::AirSupportCommand msg;
-    msg.set_command_id(1);
-    sendAndPrint(QStringLiteral("AirSupportCommand"), msg);
     QVERIFY(true);
   }
 

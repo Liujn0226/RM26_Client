@@ -84,19 +84,6 @@ QString mqttTopicForMessage(const robomaster::RoboMasterMessage &message) {
   }
 }
 
-QString airSupportCommandName(int commandId) {
-  switch (commandId) {
-  case 0:
-    return QStringLiteral("interrupt");
-  case 1:
-    return QStringLiteral("free");
-  case 2:
-    return QStringLiteral("paid");
-  default:
-    return QStringLiteral("unknown");
-  }
-}
-
 QString assemblyOperationName(int operation) {
   switch (operation) {
   case 0:
@@ -771,58 +758,6 @@ void NetworkManager::sendAssemblyCommand(int operation, int difficulty) {
 #endif
 }
 
-bool NetworkManager::sendAirSupportCommand(int commandId) {
-#ifdef RM_HAS_MQTT
-  if (shouldThrottleCommand(m_lastAirSupportCommandSentMs, 1000)) {
-    qWarning() << "NetworkManager: AirSupportCommand throttled to <= 1Hz"
-               << "commandId=" << commandId;
-    return false;
-  }
-
-  robomaster::AirSupportCommand cmd;
-  cmd.set_command_id(commandId);
-
-  const QByteArray payload = serializeMessage(cmd);
-  // AirSupportCommand.command_id 使用显式存在性，因此中断命令 command_id=0
-  // 也必须在传输数据中保留该字段。
-  if (payload.isEmpty()) {
-    qWarning() << "NetworkManager: Failed to serialize AirSupportCommand protobuf"
-               << "commandId=" << commandId
-               << "command=" << airSupportCommandName(commandId);
-    return false;
-  }
-
-  if (m_mqttManager && m_mqttManager->isConnected()) {
-    if (!m_mqttManager->publish(QStringLiteral("AirSupportCommand"), payload, 1)) {
-      qWarning() << "NetworkManager: Failed to publish AirSupportCommand"
-                 << "commandId=" << commandId
-                 << "command=" << airSupportCommandName(commandId);
-      return false;
-    }
-    const QByteArray debugLog =
-        QStringLiteral("MQTT TX AirSupportCommand topic=AirSupportCommand "
-                       "commandId=%1 command=%2 bytes=%3")
-            .arg(commandId)
-            .arg(airSupportCommandName(commandId))
-            .arg(payload.size())
-            .toUtf8();
-    qInfo() << "NetworkManager: Published AirSupportCommand via MQTT"
-            << "commandId=" << commandId
-            << "command=" << airSupportCommandName(commandId)
-            << "bytes=" << payload.size();
-    emit dataSent(debugLog);
-    return true;
-  }
-
-  qWarning() << "NetworkManager: MQTT not connected, dropping AirSupportCommand";
-  return false;
-#else
-  Q_UNUSED(commandId);
-  qWarning() << "NetworkManager: MQTT not available in this build, dropping AirSupportCommand";
-  return false;
-#endif
-}
-
 void NetworkManager::sendRobotPerformanceSelection(uint32_t shooter, uint32_t chassis, uint32_t sentryControl) {
 #ifdef RM_HAS_MQTT
   robomaster::RobotPerformanceSelectionCommand cmd;
@@ -849,40 +784,6 @@ void NetworkManager::sendRobotPerformanceSelection(uint32_t shooter, uint32_t ch
   Q_UNUSED(chassis);
   Q_UNUSED(sentryControl);
   qWarning() << "NetworkManager: MQTT not available in this build, dropping RobotPerformanceSelectionCommand";
-#endif
-}
-
-void NetworkManager::sendHeroDeployMode(uint32_t mode) {
-#ifdef RM_HAS_MQTT
-  robomaster::HeroDeployModeEventCommand cmd;
-  cmd.set_mode(mode);
-
-  // proto3 中标量字段取默认值 0 时，合法序列化结果可能是“空 payload”。
-  // 英雄退出部署命令 mode=0 就属于这种情况，不能把空 payload 误判成失败。
-  std::string buffer;
-  if (!cmd.SerializeToString(&buffer)) {
-    qWarning() << "NetworkManager: Failed to serialize HeroDeployModeEventCommand protobuf";
-    return;
-  }
-  const QByteArray payload(buffer.data(), static_cast<int>(buffer.size()));
-
-  if (m_mqttManager && m_mqttManager->isConnected()) {
-    if (!m_mqttManager->publish(QStringLiteral("HeroDeployModeEventCommand"),
-                                payload, 1)) {
-      qWarning() << "NetworkManager: Failed to publish HeroDeployModeEventCommand"
-                 << "mode=" << mode << "payloadSize=" << payload.size();
-      return;
-    }
-    emit dataSent(payload);
-    qInfo() << "NetworkManager: Published HeroDeployModeEventCommand via MQTT"
-            << "mode=" << mode << "bytes=" << payload.size();
-    return;
-  }
-
-  qWarning() << "NetworkManager: MQTT not connected, dropping HeroDeployModeEventCommand";
-#else
-  Q_UNUSED(mode);
-  qWarning() << "NetworkManager: MQTT not available in this build, dropping HeroDeployModeEventCommand";
 #endif
 }
 
@@ -1116,14 +1017,12 @@ void NetworkManager::subscribeToTopics() {
       "CustomByteBlock",        // 机器人自定义上传数据流
       "TechCoreMotionStateSync", // 科技核心运动状态同步
       "RobotPerformanceSelectionSync", // 性能体系状态同步
-      "DeployModeStatusSync",   // 英雄部署模式状态同步
       "Event",                  // 事件通知
       "CustomRobotData",         // 自定义机器人数据
       "RuneStatusSync",         // 能量机关状态同步
       "SentryStatusSync",       // 哨兵姿态与弱化状态
       "DartSelectTargetStatusSync", // 飞镖目标选择状态同步
       "SentryCtrlResult",       // 哨兵控制结果
-      "AirSupportStatusSync",   // 空中支援状态
   };
 
   for (const QString &topic : topics) {
@@ -1618,40 +1517,6 @@ void NetworkManager::processMqttMessage(const QString &topic,
       qInfo() << "NetworkManager:" << debugLog;
       emit dataReceived(debugLog);
       m_gameData->updatePenalty(msg);
-    }
-  } else if (topic == "AirSupportStatusSync") {
-    robomaster::AirSupportStatusSync msg;
-    if (msg.ParseFromArray(payload.data(), payload.size())) {
-      dumpMqttEvent(
-          QStringLiteral("parsed"), topic, payload, m_gameData,
-          QStringLiteral("AirSupportStatusSync status=%1 left_time=%2 cost=%3 "
-                         "is_being_targeted=%4 shooter_status=%5")
-              .arg(msg.airsupport_status())
-              .arg(msg.left_time())
-              .arg(msg.cost_coins())
-              .arg(msg.is_being_targeted())
-              .arg(msg.shooter_status()),
-          QJsonObject{{QStringLiteral("airsupport_status"),
-                       static_cast<int>(msg.airsupport_status())},
-                      {QStringLiteral("left_time"),
-                       static_cast<int>(msg.left_time())},
-                      {QStringLiteral("cost_coins"),
-                       static_cast<int>(msg.cost_coins())},
-                      {QStringLiteral("is_being_targeted"),
-                       static_cast<int>(msg.is_being_targeted())},
-                      {QStringLiteral("shooter_status"),
-                       static_cast<int>(msg.shooter_status())}});
-      m_gameData->updateAirSupportStatusSync(msg);
-    }
-  } else if (topic == "DeployModeStatusSync") {
-    robomaster::DeployModeStatusSync msg;
-    if (msg.ParseFromArray(payload.data(), payload.size())) {
-      dumpMqttEvent(
-          QStringLiteral("parsed"), topic, payload, m_gameData,
-          QStringLiteral("DeployModeStatusSync status=%1").arg(msg.status()),
-          QJsonObject{{QStringLiteral("status"),
-                       static_cast<int>(msg.status())}});
-      m_gameData->updateDeployModeStatusSync(msg);
     }
   }
 

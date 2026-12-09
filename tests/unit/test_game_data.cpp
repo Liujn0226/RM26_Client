@@ -593,6 +593,73 @@ private slots:
     QCOMPARE(victim->maxHP, 200);
   }
 
+  void testYellowCardUsesRefereeTotalForEngineer() {
+    GameData gameData;
+    gameData.setMyRobotId(2);
+    QSignalSpy systemMessages(&gameData, &GameData::systemMessageReceived);
+
+    robomaster::PenaltyInfo penalty;
+    penalty.set_penalty_type(1);
+    for (const unsigned total : {1u, 2u, 2u, 3u}) {
+      penalty.set_total_penalty_num(total);
+      gameData.updatePenalty(penalty);
+      QCOMPARE(gameData.yellowCardCount(), static_cast<int>(total));
+      QVERIFY(systemMessages.last().at(0).toString().contains(
+          QStringLiteral("本局已累计 %1 张黄牌").arg(total)));
+    }
+
+    penalty.set_penalty_type(2);
+    penalty.set_total_penalty_num(1);
+    gameData.updatePenalty(penalty);
+    QCOMPARE(gameData.yellowCardCount(), 3);
+    QCOMPARE(systemMessages.count(), 4);
+  }
+
+  void testSpeedLockUsesOnlyExplicitOverspeedPenalty() {
+    GameData gameData;
+    gameData.setMyRobotId(1);
+    robomaster::RobotStatus status;
+    status.set_id(1);
+    status.set_hp(150);
+    status.set_chassis_enabled(false);
+    status.set_muzzle_velocity(19.0f);
+    gameData.updateRobotData(status);
+
+    auto &hero = gameData.getRobotDataRef(1);
+    QCOMPARE(hero.muzzleVelocity, 19.0f);
+    QCOMPARE(hero.shootSpeedLimit,
+             static_cast<float>(RM::RobotStats::HERO_BULLET_SPEED_LIMIT));
+    QCOMPARE(hero.speedLockState, SpeedLockState::Normal);
+
+    robomaster::PenaltyInfo penalty;
+    penalty.set_penalty_type(1);
+    penalty.set_total_penalty_num(1);
+    penalty.set_penalty_effect_sec(15);
+    gameData.updatePenalty(penalty);
+    QCOMPARE(hero.speedLockState, SpeedLockState::Normal);
+
+    penalty.set_penalty_type(6);
+    penalty.set_penalty_effect_sec(0);
+    gameData.updatePenalty(penalty);
+    QCOMPARE(hero.speedLockState, SpeedLockState::Normal);
+
+    penalty.set_penalty_effect_sec(15);
+    gameData.updatePenalty(penalty);
+    QCOMPARE(hero.speedLockState, SpeedLockState::Locked15s);
+    QCOMPARE(hero.speedLockSeconds, 15);
+
+    penalty.set_penalty_effect_sec(20);
+    gameData.updatePenalty(penalty);
+    QCOMPARE(hero.speedLockState, SpeedLockState::Locked20s);
+    QCOMPARE(hero.speedLockSeconds, 20);
+    QVERIFY(hero.speedLockDeadline.remainingTime() > 15000);
+
+    hero.speedLockDeadline.setRemainingTime(0);
+    QVERIFY(QMetaObject::invokeMethod(&gameData, "onUpdateTimer"));
+    QCOMPARE(hero.speedLockState, SpeedLockState::Normal);
+    QCOMPARE(hero.speedLockSeconds, 0);
+  }
+
   void testOverPowerPenaltyUpdatesChassisStatus() {
     GameData gameData;
     gameData.setMyRobotId(1);
@@ -795,75 +862,68 @@ private slots:
              RM::Dart::kOcclusionFixedHit1);
   }
 
-  void testEvent8AirSupportCounteredEmitsSoundSelector() {
-    GameData gameData;
-    QSignalSpy soundSpy(&gameData, &GameData::airSupportCountered);
-    QSignalSpy systemSpy(&gameData, &GameData::systemMessageReceived);
+  void testPositionOccupationEvents_data() {
+    QTest::addColumn<int>("eventId");
+    QTest::addColumn<QByteArray>("parameter");
+    QTest::addColumn<QString>("expectedMessage");
 
+    QTest::newRow("red-outpost-red-temporary")
+        << 5 << QByteArray("1") << QStringLiteral("红方临时占领 R 前哨阵地");
+    QTest::newRow("red-outpost-red-complete")
+        << 5 << QByteArray("2") << QStringLiteral("红方完全占领 R 前哨阵地");
+    QTest::newRow("red-outpost-blue-temporary")
+        << 5 << QByteArray("3") << QStringLiteral("蓝方临时占领 R 前哨阵地");
+    QTest::newRow("red-outpost-blue-complete")
+        << 5 << QByteArray("4") << QStringLiteral("蓝方完全占领 R 前哨阵地");
+    QTest::newRow("blue-outpost-red-temporary")
+        << 6 << QByteArray("1") << QStringLiteral("红方临时占领 B 前哨阵地");
+    QTest::newRow("blue-outpost-red-complete")
+        << 6 << QByteArray("2") << QStringLiteral("红方完全占领 B 前哨阵地");
+    QTest::newRow("blue-outpost-blue-temporary")
+        << 6 << QByteArray("3") << QStringLiteral("蓝方临时占领 B 前哨阵地");
+    QTest::newRow("blue-outpost-blue-complete")
+        << 6 << QByteArray("4") << QStringLiteral("蓝方完全占领 B 前哨阵地");
+    QTest::newRow("red-base-red-complete")
+        << 7 << QByteArray("1") << QStringLiteral("红方完全占领 R 基地阵地");
+    QTest::newRow("red-base-blue-temporary")
+        << 7 << QByteArray("2") << QStringLiteral("蓝方临时占领 R 基地阵地");
+    QTest::newRow("blue-base-blue-complete")
+        << 8 << QByteArray("1") << QStringLiteral("蓝方完全占领 B 基地阵地");
+    QTest::newRow("blue-base-red-temporary")
+        << 8 << QByteArray("2") << QStringLiteral("红方临时占领 B 基地阵地");
+    QTest::newRow("outpost-invalid-status") << 6 << QByteArray("5") << QString();
+    QTest::newRow("base-invalid-status") << 8 << QByteArray("3") << QString();
+    QTest::newRow("base-legacy-team-name") << 7 << QByteArray("RED") << QString();
+    QTest::newRow("base-empty-parameter") << 7 << QByteArray() << QString();
+  }
+
+  void testPositionOccupationEvents() {
+    QFETCH(int, eventId);
+    QFETCH(QByteArray, parameter);
+    QFETCH(QString, expectedMessage);
+
+    GameData gameData;
+    QSignalSpy systemSpy(&gameData, &GameData::systemMessageReceived);
+    QSignalSpy popupSpy(&gameData, &GameData::officialEventPopupRequested);
     robomaster::RoboMasterMessage message;
     auto *event = message.mutable_event();
-    event->set_event_id(8);
-    event->set_param("2");
+    event->set_event_id(eventId);
+    event->set_param(parameter.toStdString());
 
     gameData.processProtocolData(message);
 
-    QCOMPARE(soundSpy.count(), 1);
-    QCOMPARE(soundSpy.takeFirst().at(0).toString(),
-             QStringLiteral("2"));
+    if (expectedMessage.isEmpty()) {
+      QCOMPARE(systemSpy.count(), 0);
+      QCOMPARE(popupSpy.count(), 0);
+      return;
+    }
     QCOMPARE(systemSpy.count(), 1);
     QCOMPARE(systemSpy.takeFirst().at(0).toString(),
-             QStringLiteral("7:00 对方空中支援被反制，己方剩余可反制次数 2"));
-  }
-
-  void testAirSupportLaserTargetingUsesStateEdges() {
-    GameData gameData;
-    QSignalSpy targetingSpy(
-        &gameData, &GameData::airSupportTargetingStateChanged);
-    QSignalSpy statusSpy(&gameData, &GameData::airSupportStatusUpdated);
-
-    robomaster::AirSupportStatusSync status;
-    status.set_airsupport_status(1);
-    status.set_left_time(30);
-    status.set_cost_coins(5);
-    status.set_is_being_targeted(1);
-    status.set_shooter_status(1);
-
-    gameData.updateAirSupportStatusSync(status);
-    QCOMPARE(gameData.airSupportIsBeingTargeted(), 1);
-    QCOMPARE(gameData.airSupportShooterStatus(), 1);
-    QCOMPARE(targetingSpy.count(), 1);
-    QCOMPARE(targetingSpy.at(0).at(0).toBool(), true);
-    QCOMPARE(statusSpy.count(), 1);
-
-    gameData.updateAirSupportStatusSync(status);
-    QCOMPARE(targetingSpy.count(), 1);
-    QCOMPARE(statusSpy.count(), 1);
-
-    status.set_left_time(29);
-    gameData.updateAirSupportStatusSync(status);
-    QCOMPARE(targetingSpy.count(), 1);
-    QCOMPARE(statusSpy.count(), 2);
-
-    status.set_shooter_status(0);
-    gameData.updateAirSupportStatusSync(status);
-    QCOMPARE(gameData.airSupportShooterStatus(), 0);
-    QCOMPARE(targetingSpy.count(), 1);
-    QCOMPARE(statusSpy.count(), 3);
-
-    status.set_is_being_targeted(0);
-    gameData.updateAirSupportStatusSync(status);
-    QCOMPARE(targetingSpy.count(), 2);
-    QCOMPARE(targetingSpy.at(1).at(0).toBool(), false);
-
-    status.set_is_being_targeted(2);
-    gameData.updateAirSupportStatusSync(status);
-    QCOMPARE(gameData.airSupportIsBeingTargeted(), 2);
-    QCOMPARE(targetingSpy.count(), 2);
-
-    status.set_is_being_targeted(1);
-    gameData.updateAirSupportStatusSync(status);
-    QCOMPARE(targetingSpy.count(), 3);
-    QCOMPARE(targetingSpy.at(2).at(0).toBool(), true);
+             QStringLiteral("7:00 ") + expectedMessage);
+    QCOMPARE(popupSpy.count(), 1);
+    const auto popup = popupSpy.takeFirst();
+    QCOMPARE(popup.at(0).toInt(), eventId);
+    QCOMPARE(popup.at(1).toString(), expectedMessage);
   }
 
   void testAllyBaseArmorOpenedUsesStateEdgesForRedPerspective() {

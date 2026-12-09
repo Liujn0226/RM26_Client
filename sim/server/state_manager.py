@@ -763,6 +763,7 @@ class StateManager:
                                 self.warning_queue.append({
                                     "type": "referee_warning",
                                     "level": 6,
+                                    "penalty_effect_sec": 15,  # 模拟用的锁定时长
                                     "offending_robot_id": rid,
                                     "count": 1
                                 })
@@ -786,6 +787,7 @@ class StateManager:
                                 self.warning_queue.append({
                                     "type": "referee_warning",
                                     "level": 4,
+                                    "penalty_type": 4,  # MQTT 超功率，区别于 0x0104 判负
                                     "offending_robot_id": rid,
                                     "count": 1
                                 })

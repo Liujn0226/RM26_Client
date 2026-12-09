@@ -60,6 +60,23 @@ PACKED_STRUCT_END;
 
 // --- 协议解析函数 ---
 
+robomaster::RefereeWarningData
+Protocol::decodeRefereeWarning(const referee_warning_t &data, const char *source) {
+  robomaster::RefereeWarningData warning;
+  // 0x0104: 1=双方黄牌，2=单机黄牌；PenaltyInfo 的两者编号相反。
+  quint8 level = data.level;
+  if (level == 1 || level == 2) {
+    level = 3 - level;
+  }
+  warning.set_level(level);
+  warning.set_offending_robot_id(data.offending_robot_id);
+  warning.set_count(data.count);
+  warning.set_total_penalty_num(data.count);
+  warning.set_source(source);
+  warning.set_timestamp(QDateTime::currentMSecsSinceEpoch());
+  return warning;
+}
+
 /**
  * @brief 解析二进制协议数据包
  * @details 将收到的原始二进制数据解析为 Protobuf 消息对象。
@@ -305,12 +322,7 @@ bool Protocol::parsePacket(const QByteArray &packet,
   case CmdID::REFEREE_WARNING: {
     referee_warning_t data;
     if (deserialize(payload, data)) {
-      auto *warning = message.mutable_referee_warning();
-      warning->set_level(data.level);
-      warning->set_offending_robot_id(data.offending_robot_id);
-      warning->set_count(data.count);
-      warning->set_source("SERIAL");
-      warning->set_timestamp(QDateTime::currentMSecsSinceEpoch());
+      *message.mutable_referee_warning() = decodeRefereeWarning(data, "SERIAL");
 
       hasPayload = true;
     }

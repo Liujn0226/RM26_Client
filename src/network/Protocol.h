@@ -503,6 +503,10 @@ public:
   static bool parsePacket(const QByteArray &packet,
                           robomaster::RoboMasterMessage &message);
 
+  // 将 0x0104 的黄牌编号转换为客户端使用的 PenaltyInfo 编号。
+  static robomaster::RefereeWarningData
+  decodeRefereeWarning(const referee_warning_t &data, const char *source);
+
   /**
    * @brief 序列化数据包
    * @details 将 RoboMasterMessage 对象序列化为 UDP 数据报。

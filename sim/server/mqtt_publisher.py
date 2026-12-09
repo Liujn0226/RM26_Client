@@ -627,6 +627,7 @@ class MQTTPublisher:
                     state = self.state_manager.get_state()
                     with self._periodic_publish_log_scope():
                         self._publish_game_status(state)
+                    self._publish_pending_warnings()
             except Exception as e:
                 print(f"MQTTPublisher: 5Hz 发布错误 - {e}")
             time.sleep(0.2)
@@ -1640,21 +1641,27 @@ class MQTTPublisher:
             msg.param = str(event.get("param", event_type or ""))
             self._publish("Event", msg.SerializeToString())
 
-    def publish_pending_warnings(self):
-        """
-        立即发布所有待处理的警告事件（PenaltyInfo）。
-        触发式发送，用于裁判警告操作时立即通知客户端。
-        """
-        self._publish_pending_warnings()
-
     def _publish_pending_warnings(self):
         if pb is None:
             return
 
+        current_robot_id = self._effective_current_robot_id()
         for warning in self.state_manager.get_warning_events():
+            raw_level = int(warning.get("level", 0))
+            # 0x0104 的双方/单机黄牌编号与 MQTT 相反，判负没有对应类型。
+            penalty_type = warning.get(
+                "penalty_type", {1: 2, 2: 1, 3: 3, 5: 5, 6: 6}.get(raw_level)
+            )
+            if penalty_type is None:
+                continue
+            if penalty_type != 2 and warning.get("offending_robot_id") != current_robot_id:
+                continue
+
             msg = pb.PenaltyInfo()
-            msg.penalty_type = int(warning.get("level", 0))
-            msg.penalty_effect_sec = self.PENALTY_EFFECT_DEFAULT_SEC
+            msg.penalty_type = penalty_type
+            msg.penalty_effect_sec = warning.get(
+                "penalty_effect_sec", self.PENALTY_EFFECT_DEFAULT_SEC
+            )
             msg.total_penalty_num = max(
                 self.PENALTY_COUNT_DEFAULT,
                 int(warning.get("count", self.PENALTY_COUNT_DEFAULT)),

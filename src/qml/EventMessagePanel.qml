@@ -27,7 +27,6 @@ Item {
     property bool eventIsRedTeam: boolFromMap(dartMessageData, "isRedTeam", isRedTeam)
     property string dartTargetName: stringFromMap(dartMessageData, "targetName", "")
     property bool isDartMode: panelMode === "dart"
-    property bool isLaserTargetedMode: panelMode === "laserTargeted"
 
     // Buff 取攻击/防御/冷却三个增益的level
     property var buffTimedData: root.gameDataContext ? root.gameDataContext.buffTimedData : ({})
@@ -84,21 +83,21 @@ Item {
         fillMode: Image.PreserveAspectFit
         smooth: true
         cache: true
-        visible: !root.isDartMode && !root.isLaserTargetedMode
+        visible: !root.isDartMode
     }
 
     ColumnLayout {
         id: textBlock
         anchors.left: parent.left
-        anchors.leftMargin: (root.isDartMode || root.isLaserTargetedMode) ? 28 : 126
+        anchors.leftMargin: root.isDartMode ? 28 : 126
         anchors.right: parent.right
-        anchors.rightMargin: (root.isDartMode || root.isLaserTargetedMode) ? 28 : 20
+        anchors.rightMargin: root.isDartMode ? 28 : 20
         anchors.verticalCenter: parent.verticalCenter
         anchors.verticalCenterOffset: -1
         spacing: 4
 
         RowLayout {
-            visible: !root.isDartMode && !root.isLaserTargetedMode
+            visible: !root.isDartMode
             Layout.fillWidth: true
             Layout.preferredHeight: 20
             spacing: 12
@@ -136,7 +135,7 @@ Item {
         }
 
         RowLayout {
-            visible: root.isDartMode && !root.isLaserTargetedMode
+            visible: root.isDartMode
             Layout.fillWidth: true
             Layout.alignment: Qt.AlignHCenter
             spacing: 10
@@ -157,18 +156,7 @@ Item {
         }
 
         Text {
-            visible: root.isLaserTargetedMode
-            Layout.fillWidth: true
-            text: "我方无人机被照射"
-            color: "#F2555A"
-            font.pixelSize: 22
-            font.bold: true
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
-        }
-
-        Text {
-            visible: !root.isDartMode && !root.isLaserTargetedMode
+            visible: !root.isDartMode
             Layout.fillWidth: true
             text: "平均环数/灯臂数 " + root.averageRings.toFixed(1) + " / " + root.activatedArms + "，获" + root.attackBuff.maxTime + "秒的"
             color: "#CAD2D0"
@@ -178,7 +166,7 @@ Item {
         }
 
         Text {
-            visible: !root.isDartMode && !root.isLaserTargetedMode
+            visible: !root.isDartMode
             Layout.fillWidth: true
             text: root.attackBuff.level + "%攻击加成，" + root.defenseBuff.level + "%防御加成，" + root.coolingBuff.level + "倍冷却增益"
             color: "#AEB6B4"

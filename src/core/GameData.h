@@ -15,6 +15,7 @@
 #include "../network/Protocol.h"
 #include "TimedEventRules.h"
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QImage>
 #include <QList>
 #include <QMap>
@@ -42,8 +43,6 @@ class RobotModuleStatus; // 模块状态 Protobuf 前向声明
 class RobotStaticStatus;
 class RobotDynamicStatus;
 class TechCoreMotionStateSync;
-class DeployModeStatusSync;
-class AirSupportStatusSync;
 class RuneStatusSync;
 class RobotPosition;
 class GroundRobotPosition;
@@ -246,7 +245,8 @@ struct RobotData {
   float muzzleVelocity;       // 射击初速度 (m/s)
   float shootSpeedLimit;      // 射击初速度上限 (m/s)
   SpeedLockState speedLockState; // 射速超限锁定状态
-  quint16 speedLockSeconds; // 射速超限剩余锁定时间
+  quint16 speedLockSeconds; // 裁判下发的锁定时长
+  QDeadlineTimer speedLockDeadline{QDeadlineTimer::Forever};
 
   // 弹量相关
   quint16 allowedAmmo17mm;    // 17mm 允许发弹量
@@ -676,12 +676,6 @@ Q_PROPERTY(QVariantMap robotRespawnStatus READ robotRespawnStatus NOTIFY robotRe
   Q_PROPERTY(int ammo17mmExchangeCount READ ammo17mmExchangeCount NOTIFY exchangeCountsUpdated)
   Q_PROPERTY(int ammo42mmExchangeCount READ ammo42mmExchangeCount NOTIFY exchangeCountsUpdated)
   Q_PROPERTY(int engineerPer10sReward READ engineerPer10sReward NOTIFY engineerRewardUpdated)
-  Q_PROPERTY(int deployModeStatus READ deployModeStatus NOTIFY deployModeStatusChanged)
-  Q_PROPERTY(int airSupportStatus READ airSupportStatus NOTIFY airSupportStatusUpdated)
-  Q_PROPERTY(int airSupportLeftTime READ airSupportLeftTime NOTIFY airSupportStatusUpdated)
-  Q_PROPERTY(int airSupportCostCoins READ airSupportCostCoins NOTIFY airSupportStatusUpdated)
-  Q_PROPERTY(int airSupportIsBeingTargeted READ airSupportIsBeingTargeted NOTIFY airSupportStatusUpdated)
-  Q_PROPERTY(int airSupportShooterStatus READ airSupportShooterStatus NOTIFY airSupportStatusUpdated)
   Q_PROPERTY(int siloTargetId READ siloTargetId NOTIFY siloStatusChanged)
   Q_PROPERTY(int siloGateState READ siloGateState NOTIFY siloStatusChanged)
   Q_PROPERTY(bool siloOnline READ siloOnline NOTIFY siloStatusChanged)
@@ -892,14 +886,6 @@ public:
   int ammo17mmExchangeCount() const { return m_ammo17mmExchangeCount; }
   int ammo42mmExchangeCount() const { return m_ammo42mmExchangeCount; }
   int engineerPer10sReward() const { return m_engineerPer10sReward; }
-  int deployModeStatus() const { return m_deployModeStatus; }
-  int airSupportStatus() const { return m_airSupportStatus; }
-  int airSupportLeftTime() const { return m_airSupportLeftTime; }
-  int airSupportCostCoins() const { return m_airSupportCostCoins; }
-  int airSupportIsBeingTargeted() const {
-    return m_airSupportIsBeingTargeted;
-  }
-  int airSupportShooterStatus() const { return m_airSupportShooterStatus; }
   int siloTargetId() const { return m_siloTargetId; }
   int siloGateState() const { return m_siloGateState; }
 
@@ -1082,9 +1068,7 @@ public:
 
   void updateBuff(const robomaster::Buff &data);
   void updateRuneStatusSync(const robomaster::RuneStatusSync &data);
-  void updateAirSupportStatusSync(const robomaster::AirSupportStatusSync &data);
   void updateTechCoreMotionStateSync(const robomaster::TechCoreMotionStateSync &data);
-  void updateDeployModeStatusSync(const robomaster::DeployModeStatusSync &data);
   void updateGroundRobotPosition(const robomaster::GroundRobotPosition &data);
   void updateEnemyPositions(const robomaster::MapRobotData &data);
   // 0x020D 雷达标记/能量机关数据更新
@@ -1183,9 +1167,6 @@ public slots:
 
   // 比赛时间更新
   void updateGameTime();
-
-  // 射速限制检查 (由判罚触发)
-  void checkSpeedLimit(RobotData *robot, bool isPenaltyTriggered = false);
 
   // 处理比赛结果（来自协议或其它来源）
   void processGameResult(quint8 winner);
@@ -1306,12 +1287,6 @@ signals:
   void dartMessageDataChanged();
   void dartMessageTriggered();
 
-  // 空中支援信号
-  void airSupportStarted(bool isRedTeam);
-  void airSupportTargetingStateChanged(bool targeted);
-  // event=8 参数透传，供 UI 侧映射不同提示音
-  void airSupportCountered(const QString &soundSelector);
-
   // 官方事件弹窗信号
   void officialEventPopupRequested(int eventId, const QString &message);
 
@@ -1354,8 +1329,6 @@ signals:
   void economyUpdated();
   void currentTeamEconomyChanged();
   void engineerRewardUpdated();
-  void deployModeStatusChanged();
-  void airSupportStatusUpdated();
   void siloStatusChanged();
   void techCoreMotionStateSyncUpdated();
   void baseHealthUpdatedProxy(); // 用于 QML 的无参数信号
@@ -1461,14 +1434,7 @@ private:
   int m_lastRuneStatusSyncStatus = 0;
   QVariantMap m_dartMessageData;
   TechCoreMotionStateData m_techCoreMotionState;
-  int m_deployModeStatus = 0;
-  int m_airSupportStatus = 0;
-  int m_airSupportLeftTime = 0;
-  int m_airSupportCostCoins = 0;
-  int m_airSupportIsBeingTargeted = 0;
-  int m_airSupportShooterStatus = 0;
   int m_lastPeriodicRewardNotifyTime = -1;
-  int m_lastPeriodicAirSupportNotifyTime = -1;
   int m_siloTargetId = 1;
   int m_siloGateState = 0;
   qint64 m_lastSiloUpdateMs = 0; // 最近一次收到 DartSelectTargetStatusSync 的时间戳（ms）

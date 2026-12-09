@@ -75,24 +75,16 @@ int settingsRobotIdForShortcut(const QKeyEvent *event) {
   switch (event->key()) {
   case Qt::Key_1:
     return 1;
-  case Qt::Key_2:
-    return 2;
   case Qt::Key_3:
     return 3;
   case Qt::Key_4:
     return 4;
-  case Qt::Key_5:
-    return 6;
   case Qt::Key_6:
     return 101;
-  case Qt::Key_7:
-    return 102;
   case Qt::Key_8:
     return 103;
   case Qt::Key_9:
     return 104;
-  case Qt::Key_0:
-    return 106;
   default:
     return 0;
   }
@@ -118,13 +110,6 @@ bool shouldCaptureSettingsPanelShortcut(const QKeyEvent *event,
 
   return settingsRobotIdForShortcut(event) > 0 ||
          (robotSelectionPending && isSettingsPanelConfirmHotkey(event));
-}
-
-bool isEngineerConfirmHotkey(const QKeyEvent *event) {
-  if (!event || event->isAutoRepeat() || event->modifiers() != Qt::NoModifier) {
-    return false;
-  }
-  return event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter;
 }
 
 bool canUseKeyboardMouseControl(bool loginActive, bool tacticalMode) {

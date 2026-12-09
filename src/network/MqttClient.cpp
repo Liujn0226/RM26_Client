@@ -131,15 +131,6 @@ void MqttClient::handlePayload(const QString &topic,
     }
   }
 
-  if (topic == QStringLiteral("AirSupportStatusSync")) {
-    robomaster::AirSupportStatusSync msg;
-    if (msg.ParseFromArray(payload.constData(), payload.size())) {
-      m_gameData->updateAirSupportStatusSync(msg);
-      emit messageReceived(topic, payload.size());
-      return;
-    }
-  }
-
   if (topic == QStringLiteral("TechCoreMotionStateSync")) {
     robomaster::TechCoreMotionStateSync msg;
     if (msg.ParseFromArray(payload.constData(), payload.size())) {
@@ -155,15 +146,6 @@ void MqttClient::handlePayload(const QString &topic,
       robomaster::RoboMasterMessage wrapper;
       *wrapper.mutable_event() = msg;
       m_gameData->processProtocolData(wrapper);
-      emit messageReceived(topic, payload.size());
-      return;
-    }
-  }
-
-  if (topic == QStringLiteral("DeployModeStatusSync")) {
-    robomaster::DeployModeStatusSync msg;
-    if (msg.ParseFromArray(payload.constData(), payload.size())) {
-      m_gameData->updateDeployModeStatusSync(msg);
       emit messageReceived(topic, payload.size());
       return;
     }

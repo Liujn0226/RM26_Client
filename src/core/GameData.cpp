@@ -124,14 +124,40 @@ QString assemblyResultText(int resultCode) {
   }
 }
 
-QString airSupportCounteredText(const QString &param) {
-  bool ok = false;
-  const int remainingCounterCount = param.toInt(&ok);
-  if (ok) {
-    return QStringLiteral("对方空中支援被反制，己方剩余可反制次数 %1")
-        .arg(remainingCounterCount);
+// RoboMaster 2027 通信协议 V1.0.0，§2.2.7 Event。
+QString positionOccupationEventText(int eventId, const QString &param) {
+  const int occupation = param.toInt();
+  QString position;
+  bool redOccupier;
+  bool complete;
+  switch (eventId) {
+  case 5:
+  case 6:
+    if (occupation < 1 || occupation > 4) {
+      return {};
+    }
+    position = eventId == 5 ? QStringLiteral("R 前哨阵地")
+                            : QStringLiteral("B 前哨阵地");
+    redOccupier = occupation <= 2;
+    complete = occupation % 2 == 0;
+    break;
+  case 7:
+  case 8:
+    if (occupation < 1 || occupation > 2) {
+      return {};
+    }
+    position = eventId == 7 ? QStringLiteral("R 基地阵地")
+                            : QStringLiteral("B 基地阵地");
+    complete = occupation == 1;
+    redOccupier = eventId == 7 ? complete : !complete;
+    break;
+  default:
+    return {};
   }
-  return QStringLiteral("对方空中支援被反制");
+  return QStringLiteral("%1%2占领 %3")
+      .arg(redOccupier ? QStringLiteral("红方") : QStringLiteral("蓝方"),
+           complete ? QStringLiteral("完全") : QStringLiteral("临时"),
+           position);
 }
 
 QString normalizedSystemMessageColor(const QString &color) {
@@ -384,23 +410,10 @@ QString officialEventPopupMessageForEvent(const robomaster::Event &data,
                                                          : QStringLiteral("大"));
   }
   case 5:
-    return QStringLiteral("己方英雄累计造成狙击伤害 %1").arg(param);
   case 6:
-    return QStringLiteral("对方英雄累计造成狙击伤害 %1").arg(param);
-  case 7: {
-    if (param.compare("RED", Qt::CaseInsensitive) == 0) {
-      return QStringLiteral("红方呼叫了空中支援");
-    }
-    if (param.compare("BLUE", Qt::CaseInsensitive) == 0) {
-      return QStringLiteral("蓝方呼叫了空中支援");
-    }
-    if (param.isEmpty()) {
-      return QStringLiteral("对方呼叫了空中支援");
-    }
-    return QStringLiteral("空中支援事件");
-  }
+  case 7:
   case 8:
-    return airSupportCounteredText(param);
+    return positionOccupationEventText(eventId, param);
   case 9: {
     QString normalizedParam = param;
     normalizedParam.replace(QStringLiteral("，"), QStringLiteral(","));
@@ -850,97 +863,6 @@ void GameData::updateStandardStatus(RobotData *robot, const robomaster::RobotSta
     if (prevHP == 0 && robot->currentHP > 0) {
         resetInjuryStatsOnRespawn();
     }
-}
-
-//封装了射速上限计算和超速判定逻辑
-void GameData::checkSpeedLimit(RobotData *robot, bool isPenaltyTriggered) {
-    if (!robot) return;
-
-    // --- 射速上限计算 ---
-    // 计算当前模式下的射速上限
-    float limit = 30.0f; // 默认上限(如工程机器人)
-
-    if (robot->type == RobotType::INFANTRY_3 ||
-        robot->type == RobotType::INFANTRY_4 ||
-        robot->type == RobotType::INFANTRY_5 ||
-        robot->type == RobotType::AERIAL ||
-        robot->type == RobotType::SENTRY) {
-        limit = 25.0f;
-    } else if (robot->type == RobotType::HERO) {
-        // 英雄机器人特殊逻辑：
-        // 默认 12m/s
-        // 远程优先 (heroRigMode==0) + 部署模式 (chassisEnabled==false) -> 16.5m/s
-        bool isRangePriority = (robot->heroRigMode == 0);
-        bool isDeploymentMode = !robot->chassisEnabled; // 底盘断电视为进入部署模式
-
-        if (isRangePriority && isDeploymentMode) {
-            limit = 16.5f;
-        } else {
-            limit = 12.0f;
-        }
-    }
-    robot->shootSpeedLimit = limit;
-
-    if(robot->speedLockState!=SpeedLockState::PermanentLocked){
-        // 仅当收到 PenaltyInfo 且射速确实超限时，才判定锁定状态
-        // 如果没有 PenaltyInfo，即使超速也不触发锁定逻辑 (等待服务器判罚)
-        if (isPenaltyTriggered && robot->muzzleVelocity > limit && robot->currentHP > 0 && robot->status != RobotStatus::DESTROYED) {
-
-            // 根据射击初速度超限惩罚机制计算锁定时间
-            float v1 = robot->muzzleVelocity;
-            float v0 = limit;
-            int lockTime = 0;
-            SpeedLockState newState = SpeedLockState::Normal;
-
-            if (robot->type == RobotType::HERO) {
-                // 英雄机器人 (42mm 弹丸)
-                bool isDeployment = (v0 > 13.0f);
-
-                if (isDeployment) {
-                    // 部署模式 (Table Col 3)
-                    if (v1 <= 18.0f) {
-                        lockTime = 15;
-                        newState = SpeedLockState::Locked15s;
-                    } else {
-                        lockTime = 999;
-                        newState = SpeedLockState::PermanentLocked;
-                    }
-                } else {
-                    // 非部署模式 (Table Col 2)
-                    if (v1 <= 1.1f * v0) {
-                        lockTime = 15;
-                        newState = SpeedLockState::Locked15s;
-                    } else if (v1 <= 1.2f * v0) {
-                        lockTime = 20;
-                        newState = SpeedLockState::Locked20s;
-                    } else {
-                        lockTime = 999;
-                        newState = SpeedLockState::PermanentLocked;
-                    }
-                }
-            } else {
-                // 17mm 弹丸 (步兵、空中、哨兵) (Table Col 1)
-                float diff = v1 - v0;
-                if (diff < 5.0f) {
-                    lockTime = 15;
-                    newState = SpeedLockState::Locked15s;
-                } else if (diff < 10.0f) {
-                    lockTime = 20;
-                    newState = SpeedLockState::Locked20s;
-                } else {
-                    lockTime = 999;
-                    newState = SpeedLockState::PermanentLocked;
-                }
-            }
-
-            robot->speedLockSeconds = lockTime;
-            robot->speedLockState = newState;
-        } else {
-            robot->speedLockState=SpeedLockState::Normal;
-            robot->speedLockSeconds = 0;
-        }
-    }
-
 }
 
 void GameData::checkHeatLimit(RobotData *robot, bool isPenaltyConfirmed) {
@@ -1643,11 +1565,9 @@ void GameData::updateRobotData(const robomaster::RobotStatus &data) {
         // 调用全量更新逻辑
         updateStandardStatus(robot, data);
 
-        // 常规包也可能包含射速(虽然通常为0)，如果有则检查
-        // 但根据协议定义，0x0201不含射速，这里仅作防御性编程
+        // 兼容状态包中的实测初速度；超限处罚由判罚消息更新。
         if (data.muzzle_velocity() > 0) {
-             robot->muzzleVelocity = data.muzzle_velocity();
-             checkSpeedLimit(robot, false); // 更新射速上限，但不触发判罚逻辑
+            robot->muzzleVelocity = data.muzzle_velocity();
         }
         //根据id修改对应的type，防止传入的type错误
         switch(id%100){
@@ -2368,45 +2288,11 @@ void GameData::eventInfo(const robomaster::Event &data) {
       break;
   }
   case 5:
-      addSystemMessage(QStringLiteral("己方英雄累计造成狙击伤害 %1").arg(param),
-                       "#60D8B7");
-      break;
   case 6:
-      addSystemMessage(QStringLiteral("对方英雄累计造成狙击伤害 %1").arg(param),
-                       "#d52424");
+  case 7:
+  case 8:
+      addSystemMessage(positionOccupationEventText(eventId, param));
       break;
-  case 7: {
-      const QString p = param;
-      const RobotData *currentRobot = getCurrentRobot();
-      const bool myIsRed = currentRobot ? (currentRobot->team == TeamColor::RED) : true;
-      bool enemyTeamKnown = false;
-      bool enemyTeamIsRed = false;
-
-      if (p.isEmpty()) {
-          enemyTeamKnown = true;
-          enemyTeamIsRed = !myIsRed;
-      } else if (p.compare("RED", Qt::CaseInsensitive) == 0) {
-          enemyTeamKnown = true;
-          enemyTeamIsRed = true;
-      } else if (p.compare("BLUE", Qt::CaseInsensitive) == 0) {
-          enemyTeamKnown = true;
-          enemyTeamIsRed = false;
-      }
-
-      if (enemyTeamKnown && enemyTeamIsRed != myIsRed) {
-          emit airSupportStarted(enemyTeamIsRed);
-      }
-      addSystemMessage(QStringLiteral("对方呼叫了空中支援"), "#d52424");
-      break;
-  }
-  case 8:{
-    // 对方空中支援被反制。
-    // 这里透传协议 param，后续如需按不同反制类型/阶段切换音效，
-    // 只改 UI 层映射表即可，不必再动协议分发逻辑。
-    emit airSupportCountered(param);
-    addSystemMessage(airSupportCounteredText(param), "#17dd56");
-    break;
-  }
   case 9: {
       const QString normalizedParam =
           QString(param).replace(QStringLiteral("，"), QStringLiteral(","));
@@ -2862,7 +2748,6 @@ void GameData::applyOfficialGameStateSnapshot(GameStage stage,
       emit systemMessagesChanged();
     }
     m_lastPeriodicRewardNotifyTime = -1;
-    m_lastPeriodicAirSupportNotifyTime = -1;
   }
 
   if (shouldResetDartHits) {
@@ -2942,7 +2827,6 @@ void GameData::applyOfficialGameStateSnapshot(GameStage stage,
     m_hasBattleScoreBaseline = false;
     m_battleScoreBaselineRound = 0;
     m_lastPeriodicRewardNotifyTime = -1;
-    m_lastPeriodicAirSupportNotifyTime = -1;
     break;
   case GameStage::SETTLEMENT:
     m_gameState.gameStarted = false;
@@ -3075,13 +2959,12 @@ void GameData::notifyPeriodicRewards(GameStage previousStage,
   struct PeriodicRewardCheckpoint {
     int timeRemaining;
     int goldReward;
-    int airSupportSeconds;
   };
 
   //根据规则设置的硬编码
   static constexpr PeriodicRewardCheckpoint kPeriodicRewardCheckpoints[] = {
-      {419, 400, 30}, {359, 50, 20}, {299, 50, 20}, {239, 50, 20},
-      {179, 50, 20}, {119, 50, 20},{59, 150, 20}};
+      {419, 400}, {359, 50}, {299, 50}, {239, 50},
+      {179, 50}, {119, 50},{59, 150}};
 
   const GameStage currentStage = m_gameState.gameProgress;
   const int currentGameTime = m_gameState.gameTime;
@@ -3107,14 +2990,6 @@ void GameData::notifyPeriodicRewards(GameStage previousStage,
         enteredBattle && currentGameTime == checkpoint.timeRemaining;//特殊处理刚进入比赛阶段
     if (!crossedCheckpoint && !hitBattleEntryCheckpoint) {
       continue;
-    }
-
-    if (m_lastPeriodicAirSupportNotifyTime != checkpoint.timeRemaining) {
-      addSystemMessage(
-          QStringLiteral("空中机器人获得%1秒空中支援时间")
-              .arg(checkpoint.airSupportSeconds),
-          QStringLiteral("#FFFFFF"));
-      m_lastPeriodicAirSupportNotifyTime = checkpoint.timeRemaining;
     }
 
     if (m_lastPeriodicRewardNotifyTime != checkpoint.timeRemaining) {
@@ -3253,58 +3128,6 @@ void GameData::updateGameStateFromS1(int stage, int remainingTime, int redScore,
                                  static_cast<quint16>(blueScore),
                                  static_cast<quint8>(round), isPaused);
   notifyPeriodicRewards(previousStage, previousGameTime);
-}
-
-void GameData::updateAirSupportStatusSync(
-  const robomaster::AirSupportStatusSync &data) {
-  const int oldStatus = m_airSupportStatus;
-  const bool wasBeingTargeted = m_airSupportIsBeingTargeted == 1;
-  const int newStatus = static_cast<int>(data.airsupport_status());
-  const int newLeftTime = static_cast<int>(data.left_time());
-  const int newCostCoins = static_cast<int>(data.cost_coins());
-  const int newIsBeingTargeted =
-      static_cast<int>(data.is_being_targeted());
-  const int newShooterStatus = static_cast<int>(data.shooter_status());
-
-  if (m_airSupportStatus == newStatus &&
-      m_airSupportLeftTime == newLeftTime &&
-      m_airSupportCostCoins == newCostCoins &&
-      m_airSupportIsBeingTargeted == newIsBeingTargeted &&
-      m_airSupportShooterStatus == newShooterStatus) {
-    return;
-  }
-
-  m_airSupportStatus = newStatus;
-  m_airSupportLeftTime = newLeftTime;
-  m_airSupportCostCoins = newCostCoins;
-  m_airSupportIsBeingTargeted = newIsBeingTargeted;
-  m_airSupportShooterStatus = newShooterStatus;
-
-  if (oldStatus != 1 && newStatus == 1) {
-    const RobotData *currentRobot = getCurrentRobot();
-    const bool myIsRed = currentRobot ? (currentRobot->team == TeamColor::RED) : true;
-    emit airSupportStarted(myIsRed);
-  }
-
-  const bool isBeingTargeted = m_airSupportIsBeingTargeted == 1;
-  if (wasBeingTargeted != isBeingTargeted) {
-    emit airSupportTargetingStateChanged(isBeingTargeted);
-  }
-
-  emit airSupportStatusUpdated();
-  emitDataChanged();
-}
-
-void GameData::updateDeployModeStatusSync(
-    const robomaster::DeployModeStatusSync &data) {
-  const int newStatus = static_cast<int>(data.status());
-  if (m_deployModeStatus == newStatus) {
-    return;
-  }
-
-  m_deployModeStatus = newStatus;
-  emit deployModeStatusChanged();
-  emitDataChanged();
 }
 
 void GameData::updateSiloStatusFromSync(int targetId, int open) {
@@ -3891,15 +3714,7 @@ void GameData::processProtocolData(
         emit blueRuneStatusUpdated();
       }
       emit runeActived(m_runeData.type, m_runeData.status);
-    } else if (eventId == 5) {
-      addSystemMessage(QStringLiteral("己方英雄累计造成狙击伤害 %1").arg(param),
-                       QStringLiteral("#60D8B7"));
-    } else if (eventId == 6) {
-      addSystemMessage(QStringLiteral("对方英雄累计造成狙击伤害 %1").arg(param),
-                       QStringLiteral("#d52424"));
-    } else if (eventId == 7) {
-      eventInfo(evt);
-    } else if (eventId == 8) {
+    } else if (eventId >= 5 && eventId <= 8) {
       eventInfo(evt);
     } else if (eventId == 9) {
       eventInfo(evt);
@@ -3966,9 +3781,6 @@ void GameData::processProtocolData(
   } break;
   case robomaster::RoboMasterMessage::kTechCoreMotionStateSync: {
     updateTechCoreMotionStateSync(message.tech_core_motion_state_sync());
-  } break;
-  case robomaster::RoboMasterMessage::kDeployModeStatusSync: {
-    updateDeployModeStatusSync(message.deploy_mode_status_sync());
   } break;
   case robomaster::RoboMasterMessage::kBuff: {
     updateBuff(message.buff());
@@ -4404,6 +4216,16 @@ void GameData::onUpdateTimer() {
     // 更新脱战状态 (6秒无伤害且无射击视为脱战)
     QDateTime now = QDateTime::currentDateTime();
     for (auto &robot : m_robots) {
+        if (robot.speedLockDeadline.hasExpired()) {
+            robot.speedLockDeadline = QDeadlineTimer::Forever;
+            robot.speedLockState = SpeedLockState::Normal;
+            robot.speedLockSeconds = 0;
+            emit robotDataUpdated(robot.robotId);
+            if (robot.robotId == m_currentRobotId) {
+                emit myRobotUpdated();
+            }
+        }
+
         if (robot.currentHP <= 0 || robot.status == RobotStatus::DESTROYED || robot.status == RobotStatus::OFFLINE) {
             continue;
         }
@@ -4556,6 +4378,7 @@ void GameData::setSpeedOverLimit(quint8 id, bool overLimit, quint16 lockSeconds)
     } else {
         robot->speedLockState = SpeedLockState::Normal;
     }
+    robot->speedLockDeadline = QDeadlineTimer::Forever;
     robot->speedLockSeconds = lockSeconds;
     emit robotDataUpdated(id);
     if (id == m_currentRobotId) {
@@ -4710,73 +4533,45 @@ QVariantMap GameData::getMyRobot() const { return getRobotInfo(m_currentRobotId)
 int GameData::getMyRobotId() const { return m_currentRobotId; }
 
 void GameData::updateRefereeWarning(const robomaster::RefereeWarningData &data) {
-    // 统一收口处理判罚逻辑
-
-    // 1. 数据清洗/去重
-    // 可以添加逻辑：如果在短时间内收到相同内容的警告（来自不同源），则忽略
-    // 目前简单实现：只要收到就分发
-
-    // 2. 更新内部状态 (黄牌计数等)
-    if (data.offending_robot_id() > 0) {
-        int robotId = data.offending_robot_id();
-        RobotData *robot = findRobotById(robotId);
-
-        if (robot) {
-            // PenaltyInfo: 1=黄牌，2=双方黄牌；两者对当前机器人都按一次黄牌累计。
-            // 仅在明确指向某机器人的情况下更新
-            if (data.level() == 1 ) {
-                // 兼容旧逻辑：每次警告视为一次新的违规事件，执行累加
-                // 注意：由于是UDP，可能存在重包问题，理想情况应结合 count 字段做去重
-                // 这里暂按旧逻辑处理：收到一次加一次
-                int increment = 1;
-
-                if (robot->type == RobotType::ENGINEER) {
-                     // 工程机器人上限2张
-                    if (robot->yellowCardCount < 2) robot->yellowCardCount = data.total_penalty_num(); // 直接使用总数字段，避免重包导致的重复累加问题
-                    //如果是当前机器人，则显示系统消息
-                    if (robotId == m_currentRobotId)
-                    addSystemMessage(QString("黄牌已累计%1张，累计达2张将罚下机器人").arg(robot->yellowCardCount), "#d52424");
-                } else {
-                     // 其他机器人上限3张
-                    if (robot->yellowCardCount < 3) robot->yellowCardCount = data.total_penalty_num(); // 直接使用总数字段，避免重包导致的重复累加问题
-                    if (robotId == m_currentRobotId)
-                    addSystemMessage(QString("黄牌已累计%1张，累计达3张将罚下机器人").arg(robot->yellowCardCount), "#d52424");
-                }
-
-                emit robotDataUpdated(robotId);
-                if (robotId == m_currentRobotId) {
-                    emit myRobotUpdated();
-                }
-            }
-
-            // 处理超热量惩罚 (Level 5)
-            if (data.level() == 5) {
-                // 如果收到超热量警告，调用 checkHeatLimit 并标记 penaltyConfirmed=true
-                // 这样如果热量确实超过 Q2，就会触发 permanent lock 标记
-                checkHeatLimit(robot, true);
-
-                // 通知 UI 更新状态
-                emit robotDataUpdated(robotId);
-                if (robotId == m_currentRobotId) {
-                    emit myRobotUpdated();
-                }
-            } else {
-                // 检查是否为射速超限惩罚 (Level 未知，假设非 Level 5/1/2 即可能为其他)
-                // 或者我们直接检查：如果收到任意判罚 且 当前射速 > 射速上限，则判定为射速超限
-                if (robot->muzzleVelocity > robot->shootSpeedLimit) {
-                     checkSpeedLimit(robot, true);
-
-                     // 通知 UI 更新状态
-                     emit robotDataUpdated(robotId);
-                     if (robotId == m_currentRobotId) {
-                         emit myRobotUpdated();
-                     }
-                }
-            }
+  if (data.offending_robot_id() > 0) {
+    const int robotId = data.offending_robot_id();
+    if (RobotData *robot = findRobotById(robotId)) {
+      if (data.level() == 1) {
+        // 单机黄牌使用裁判累计值，双方黄牌不计入。
+        robot->yellowCardCount = static_cast<quint8>(data.total_penalty_num());
+        if (robotId == m_currentRobotId) {
+          addSystemMessage(
+              QStringLiteral("本局已累计 %1 张黄牌").arg(robot->yellowCardCount),
+              QStringLiteral("#d52424"));
         }
+        emit robotDataUpdated(robotId);
+        if (robotId == m_currentRobotId) {
+          emit myRobotUpdated();
+        }
+      } else if (data.level() == 5) {
+        checkHeatLimit(robot, true);
+        emit robotDataUpdated(robotId);
+        if (robotId == m_currentRobotId) {
+          emit myRobotUpdated();
+        }
+      } else if (data.level() == 6) {
+        // 已确认的定时档位由判罚消息驱动。
+        const auto seconds = data.penalty_effect_sec();
+        if (seconds == 15 || seconds == 20) {
+          robot->speedLockSeconds = static_cast<quint16>(seconds);
+          robot->speedLockDeadline.setRemainingTime(seconds * 1000);
+          robot->speedLockState = seconds == 15 ? SpeedLockState::Locked15s
+                                               : SpeedLockState::Locked20s;
+          emit robotDataUpdated(robotId);
+          if (robotId == m_currentRobotId) {
+            emit myRobotUpdated();
+          }
+        }
+      }
     }
+  }
 
-    emit refereeWarningUpdated(data);
+  emit refereeWarningUpdated(data);
 }
 
 // ==================== 自定义 UI 数据支持 (CustomByteBlock) ====================

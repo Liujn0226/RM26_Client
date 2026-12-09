@@ -27,7 +27,9 @@ from . import protocol
 from . import crc
 
 class UDPSender:
-    def __init__(self, state_manager, host="127.0.0.1", port=3333, current_robot_id=1):
+    def __init__(self, state_manager, host="127.0.0.1", port=3333,
+                 current_robot_id=1, send_warnings=True):
+        self.send_warnings = send_warnings
         self.state_manager = state_manager
         self.host = host
         self.port = port
@@ -55,7 +57,8 @@ class UDPSender:
                 self._send_robot_status(state["globalUnitStatus"])
                 self._send_power_heat(state["globalUnitStatus"])
                 self._send_game_result_events()  # 0x0002
-                self._send_warning_events()      # 0x0104
+                if self.send_warnings:
+                    self._send_warning_events()  # 0x0104
                 self._send_event_data_events()   # 0x0101
                 # 位置数据由 MQTT（RadarInfoToClient）即时发布，UDP 不再重复发送。
             except Exception as e:

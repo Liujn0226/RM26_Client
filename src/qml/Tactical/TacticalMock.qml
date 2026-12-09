@@ -44,7 +44,7 @@ QtObject {
     property var keyEvents: ([
         { time: "3:45", icon: "!", text: "敌方前哨站被摧毁", color: "#17dd56", priority: "P1" },
         { time: "3:40", icon: "★", text: "大能量机关被激活", color: "#FFAA00", priority: "P0" },
-        { time: "3:15", icon: "⚠", text: "敌方英雄狙击伤害 450", color: "#d52424", priority: "P2" }
+        { time: "3:15", icon: "⚠", text: "蓝方临时占领 R 基地阵地", color: "#d52424", priority: "P2" }
     ])
 
     property var mainDecision: ({

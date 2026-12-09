@@ -46,9 +46,9 @@ Rectangle {
     readonly property bool currentSelectionActive: selectedRobotType !== "" && selectedRobotType === robotSelector.currentText
     readonly property string currentRobotSelection: robotSelector.currentText
     readonly property var shortcutRobotTypes: [
-        "R1 - Hero", "R2 - Engineer", "R3 - Standard", "R4 - Standard",
-        "R6 - Aerial", "B1 - Hero", "B2 - Engineer", "B3 - Standard",
-        "B4 - Standard", "B6 - Aerial"
+        "R1 - Hero",  "R3 - Standard", "R4 - Standard",
+        "B1 - Hero", "B3 - Standard",
+        "B4 - Standard"
     ]
     property bool performanceControlsReady: false
     property bool robotShortcutPending: false
@@ -278,19 +278,26 @@ Rectangle {
                         id: robotSelector
                         Layout.fillWidth: true
                         Layout.preferredHeight: root.comboBoxHeight
-                        model: ["R1 - Hero", "R2 - Engineer", "R3 - Standard",
-                                "R4 - Standard", "R6 - Aerial", "R7 - Sentry",
-                                "B1 - Hero", "B2 - Engineer", "B3 - Standard",
-                                "B4 - Standard", "B6 - Aerial", "B7 - Sentry"]
+                        model: ["R1 - Hero", "R3 - Standard",
+                                "R4 - Standard", "R7 - Sentry",
+                                "B1 - Hero", "B3 - Standard",
+                                "B4 - Standard","B7 - Sentry"]
 
                         function syncFromSelectedRobot() {
-                            if (!root.selectedRobotType)
+                            var selectedRobotType = root.selectedRobotType
+                            if (!selectedRobotType)
                                 return
                             for (var i = 0; i < robotSelector.count; ++i) {
-                                if (robotSelector.textAt(i) === root.selectedRobotType) {
+                                if (robotSelector.textAt(i) === selectedRobotType) {
                                     robotSelector.currentIndex = i
                                     return
                                 }
+                            }
+                            if (selectedRobotType === "R2 - Engineer" ||
+                            selectedRobotType === "B2 - Engineer" ||
+                            selectedRobotType === "R6 - Aerial" ||
+                            selectedRobotType === "B6 - Aerial") {
+                            robotSelector.currentIndex = -1
                             }
                         }
 
@@ -353,7 +360,7 @@ Rectangle {
                             onClicked: {
                                 if (root.hasActiveRobot) {
                                     root.logoutRequested()
-                                } else {
+                                } else if (robotSelector.currentIndex >= 0){
                                     root.loginRequested(robotSelector.currentText)
                                 }
                             }

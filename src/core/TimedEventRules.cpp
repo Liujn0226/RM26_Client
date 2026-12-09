@@ -43,20 +43,6 @@ const QVector<TimedEventRule> &defaultTimedEventRules() {
        QStringLiteral("可开启大能量机关")},
       {QStringLiteral("big_mechanism_130"), 90, 5, 3, QStringLiteral("1:30"),
        QStringLiteral("可开启大能量机关")},
-      {QStringLiteral("air_support_659"), 419, 1, 3, QStringLiteral("6:59"),
-       QStringLiteral("空中机器人获得30秒空中支援时间")},
-      {QStringLiteral("air_support_559"), 359, 3, 3, QStringLiteral("5:59"),
-       QStringLiteral("空中机器人获得20秒空中支援时间")},
-      {QStringLiteral("air_support_459"), 299, 3, 3, QStringLiteral("4:59"),
-       QStringLiteral("空中机器人获得20秒空中支援时间")},
-      {QStringLiteral("air_support_359"), 239, 3, 3, QStringLiteral("3:59"),
-       QStringLiteral("空中机器人获得20秒空中支援时间")},
-      {QStringLiteral("air_support_259"), 179, 3, 3, QStringLiteral("2:59"),
-       QStringLiteral("空中机器人获得20秒空中支援时间")},
-      {QStringLiteral("air_support_159"), 119, 3, 3, QStringLiteral("1:59"),
-       QStringLiteral("空中机器人获得20秒空中支援时间")},
-      {QStringLiteral("air_support_059"), 59, 3, 3, QStringLiteral("0:59"),
-       QStringLiteral("空中机器人获得20秒空中支援时间")},
   };
   return rules;
 }

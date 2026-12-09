@@ -18,7 +18,6 @@ bool isSettingsPanelConfirmHotkey(const QKeyEvent *event);
 bool shouldCaptureSettingsPanelShortcut(const QKeyEvent *event,
                                         bool panelActive,
                                         bool robotSelectionPending);
-bool isEngineerConfirmHotkey(const QKeyEvent *event);
 bool canUseKeyboardMouseControl(bool loginActive, bool tacticalMode);
 bool shouldCapturePointerForRemoteControl(bool controlAvailable,
                                           bool inputBlocked);

@@ -95,10 +95,8 @@ MQTT topic
 | 键鼠控制 | `sendKeyboardMouseControl` | 登录和页面状态检查、协议限频、中性帧处理 |
 | 通用命令 | `sendCommonCommand` | 命令参数语义和网络层限频 |
 | 工程兑换 | `sendAssemblyCommand` | 操作类型、难度和同步状态 |
-| 空中支援 | `sendAirSupportCommand` | 指令语义、可用状态和限频 |
 | 地图标记 | `sendMapClickInfo` | 坐标、目标 ID、标记类型和限频 |
 | 性能体系选择 | `sendRobotPerformanceSelection` | 当前机器人身份和协议枚举 |
-| 英雄部署模式 | `sendHeroDeployMode` | 模式状态和协议枚举 |
 | 能量机关激活 | `sendRuneActivate` | 页面交互确认和协议状态 |
 
 新增动作时，先在 C++ 中提供清晰的类型化接口，再由 QML 调用。不要为了少写一层代码而向
@@ -145,7 +143,6 @@ CustomByteBlock 视频负载
 | 中央 HUD | [`CentralAimingHUD.qml`](../../src/qml/CentralAimingHUD.qml) | 当前机器人状态、比赛阶段 |
 | 小地图 | [`MiniMap.qml`](../../src/qml/MiniMap.qml) | 机器人位置、雷达信息、地图标记 |
 | 兑换面板 | [`ExchangePanel.qml`](../../src/qml/ExchangePanel.qml) | 后勤状态、同步状态和类型化命令 |
-| 部署模式 | [`DeployModePanel.qml`](../../src/qml/DeployModePanel.qml) | 部署模式状态和命令 |
 | 自定义叠加层 | [`CustomUI`](../../src/qml/CustomUI/) | `CustomByteBlock` 解析后的状态 |
 | 战术指挥页 | [`TacticalCommandPage.qml`](../../src/qml/Tactical/TacticalCommandPage.qml) | `TacticalAnalyzer` 投影、地图与视频状态 |
 | 系统与比赛事件 | [`MessageNotificationPanel.qml`](../../src/qml/MessageNotificationPanel.qml)、[`EventMessagePanel.qml`](../../src/qml/EventMessagePanel.qml) | `GameData` 事件投影 |
