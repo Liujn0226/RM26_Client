@@ -36,6 +36,11 @@ public:
    * @return bool 加载是否成功
    */
   bool loadConfig(const QString &configPath = "config.json");
+  QString loadedConfigPath() const { return m_currentConfigPath; }
+
+  bool isKeyboardMouseEnabled() const;
+  QString getRenderBackend(bool *fromConfig = nullptr) const;
+  static bool isValidRenderBackend(const QString &backend);
 
   // 应用配置访问器
   QString getAppName() const;

@@ -81,6 +81,7 @@
 #include <QQuickView>
 #include <QQuickWidget>
 #include <QQuickWindow>
+#include <QSGRendererInterface>
 #include <QVariantMap>
 
 #include "robomaster.pb.h"
@@ -563,7 +564,8 @@ void ensureAmmoPanel(QQuickWidget *&panel, QWidget *parent, GameData *gameData,
 }
 
 // --- 构造函数 - 使用 C++11 类内初始化，简化初始化列表 ---
-MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
+MainWindow::MainWindow(QWidget *parent, bool startBackgroundServices)
+    : QMainWindow(parent) {
   // 1. 核心模块初始化 (必须最先执行，创建 GameData)
   initializeCore();
   setupKeyboardMouseControlTimer();
@@ -583,7 +585,9 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
   applyTacticalMode(true);
 
   // 4. 启动服务（延迟到事件循环开始，避免构造函数中阻塞 UI 显示）
-  QTimer::singleShot(0, this, [this]() { startServices(); });
+  if (startBackgroundServices) {
+    QTimer::singleShot(0, this, [this]() { startServices(); });
+  }
 
   // 5. 安装全局事件过滤器 (用于拦截Tab键等全局快捷键)
   QApplication::instance()->installEventFilter(this);
@@ -642,7 +646,9 @@ void MainWindow::initializeCore() {
   m_gameData = new GameData(this);
 
   // 初始化网络管理器
-  m_networkManager = new NetworkManager(m_gameData, this);
+  const auto &config = ConfigManager::instance();
+  m_networkManager =
+      new NetworkManager(m_gameData, this, config.isKeyboardMouseEnabled());
 
 #ifdef RM_HAS_MQTT
   m_mqttReconnectTimer = new QTimer(this);
@@ -654,7 +660,17 @@ void MainWindow::initializeCore() {
 
   // 启动默认机器人身份以配置/环境变量为准，避免硬编码回落到 R3。
   m_selectedRobotTypeFromSettings = settingsRobotTypeLabel(
-      static_cast<quint8>(ConfigManager::instance().getClientRobotId()));
+      static_cast<quint8>(config.getClientRobotId()));
+  m_gameData->setCurrentRobotId(
+      robotIdFromSettingsType(m_selectedRobotTypeFromSettings));
+  const QString loadedPath = config.loadedConfigPath();
+  const bool keyboardMouseEnabled = m_networkManager->isKeyboardMouseEnabled();
+  qInfo().noquote().nospace()
+      << "RM26_STARTUP_CONFIG config_path=\""
+      << (loadedPath.isEmpty() ? QStringLiteral("<defaults>") : loadedPath)
+      << "\" robot_id=" << static_cast<int>(m_gameData->getCurrentRobotId())
+      << " keyboard_mouse_enabled=" << keyboardMouseEnabled
+      << " read_only=" << !keyboardMouseEnabled;
 
   // 初始化调试日志窗口
   m_debugLogWidget = new DebugLogWidget(); // 独立窗口
@@ -2307,6 +2323,34 @@ void MainWindow::createCenterArea() {
   if (m_qmlTacticalPage->rootContext()) {
     m_qmlTacticalPage->rootContext()->setContextProperty("mainWindow", this);
   }
+  auto *tacticalQuickWindow = m_qmlTacticalPage->quickWindow();
+  // QQuickWidget: software rendering does not emit sceneGraphInitialized.
+  connect(tacticalQuickWindow, &QQuickWindow::afterRendering,
+          m_qmlTacticalPage, [tacticalQuickWindow]() {
+            const auto api = tacticalQuickWindow->rendererInterface()->graphicsApi();
+            QString actual;
+            switch (api) {
+            case QSGRendererInterface::Direct3D11:
+              actual = QStringLiteral("d3d11");
+              break;
+            case QSGRendererInterface::OpenGL:
+              actual = QStringLiteral("opengl");
+              break;
+            case QSGRendererInterface::Software:
+              actual = QStringLiteral("software");
+              break;
+            default:
+              actual = QStringLiteral("unknown(%1)").arg(static_cast<int>(api));
+              break;
+            }
+            qInfo().noquote().nospace() << "RM26_RENDER_ACTUAL actual=" << actual;
+          }, Qt::ConnectionType(Qt::DirectConnection | Qt::SingleShotConnection));
+  connect(m_qmlTacticalPage, &QQuickWidget::sceneGraphError, this,
+          [](QQuickWindow::SceneGraphError error, const QString &message) {
+            qCritical().noquote() << "RM26_RENDER_ERROR code=" << error
+                                  << "message=" << message;
+            QCoreApplication::exit(EXIT_FAILURE);
+          });
   m_qmlTacticalPage->setSource(QUrl("qrc:/qml/Tactical/TacticalCommandPage.qml"));
   if (QObject *tacticalRoot = m_qmlTacticalPage->rootObject()) {
     tacticalRoot->setProperty(
@@ -2604,10 +2648,7 @@ void MainWindow::createCenterArea() {
   m_miniMap->show();
 
 
-  // 启动时按 SettingsPanel 当前选择同步视角机器人，避免固定写死红方 1 号。
-  m_gameData->setCurrentRobotId(
-      robotIdFromSettingsType(m_selectedRobotTypeFromSettings));
-  // 触发面板与小地图的刷新，读取 GameData 并同步高亮
+  // 布局就绪后，按启动时设置的机器人 ID 同步面板与小地图。
   updateCurrentRobotPanel();
 
   // 5. 布局伸缩设置
@@ -4705,8 +4746,9 @@ void MainWindow::setupKeyboardMouseControlTimer() {
 }
 
 bool MainWindow::canUseKeyboardMouseControl() const {
-  return m_networkManager && RM::InputHotkeyPolicy::canUseKeyboardMouseControl(
-                                 m_exchangeHintLoginActive, m_tacticalMode);
+  return m_networkManager && m_networkManager->isKeyboardMouseEnabled() &&
+         RM::InputHotkeyPolicy::canUseKeyboardMouseControl(
+             m_exchangeHintLoginActive, m_tacticalMode);
 }
 
 bool MainWindow::isKeyboardMouseControlBlocked() const {

@@ -8,7 +8,6 @@
 #include "ConfigManager.h"
 #include <QCoreApplication>
 #include <QByteArray>
-#include <QFileInfo>
 #include <QFileSystemWatcher>
 #include <QJsonValue>
 #include <QTimer>
@@ -58,14 +57,13 @@ bool ConfigManager::loadConfig(const QString &configPath) {
   qDebug() << "配置文件加载成功";
 
   // 更新文件监控
-  if (m_currentConfigPath != foundPath) {
-    if (!m_currentConfigPath.isEmpty()) {
-      m_watcher->removePath(m_currentConfigPath);
-    }
-    m_currentConfigPath = foundPath;
-    if (!m_currentConfigPath.isEmpty()) {
-      m_watcher->addPath(m_currentConfigPath);
-    }
+  if (m_currentConfigPath != foundPath &&
+      m_watcher->files().contains(m_currentConfigPath)) {
+    m_watcher->removePath(m_currentConfigPath);
+  }
+  m_currentConfigPath = foundPath;
+  if (!m_watcher->files().contains(m_currentConfigPath)) {
+    m_watcher->addPath(m_currentConfigPath);
   }
 
   emit configReloaded();
@@ -78,12 +76,35 @@ void ConfigManager::onFileChanged(const QString &path) {
   // 注意：某些编辑器可能会先删除再创建文件，导致 watcher 失效
   // 这里简单处理，如果文件存在则重新加载
   if (QFile::exists(path)) {
-    loadConfig(QFileInfo(path).fileName());
+    loadConfig(path);
   } else {
     // 如果文件被删除，可能需要重新添加监控（如果它再次出现）
     // 这里暂时不做复杂处理，只是尝试重新加载默认路径
-    QTimer::singleShot(100, this, [this]() { loadConfig(); });
+    QTimer::singleShot(100, this, [this, path]() {
+      if (m_currentConfigPath == path) {
+        loadConfig(QFile::exists(path) ? path : QStringLiteral("config.json"));
+      }
+    });
   }
+}
+
+bool ConfigManager::isKeyboardMouseEnabled() const {
+  const QJsonValue value = m_config["input"].toObject()["keyboard_mouse_enabled"];
+  return value.isBool() && value.toBool();
+}
+
+bool ConfigManager::isValidRenderBackend(const QString &backend) {
+  return backend == QStringLiteral("auto") || backend == QStringLiteral("d3d11") ||
+         backend == QStringLiteral("opengl") || backend == QStringLiteral("software");
+}
+
+QString ConfigManager::getRenderBackend(bool *fromConfig) const {
+  const QString backend = m_config["render"].toObject()["backend"].toString();
+  const bool valid = isValidRenderBackend(backend);
+  if (fromConfig) {
+    *fromConfig = valid;
+  }
+  return valid ? backend : QStringLiteral("auto");
 }
 
 QString ConfigManager::getAppName() const {

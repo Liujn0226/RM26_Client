@@ -9,6 +9,7 @@
  */
 
 #include "ui/MainWindow.h"
+#include "config/ConfigManager.h"
 #include "core/LogFileNaming.h"
 #include <QApplication>
 #include <QCoreApplication>
@@ -203,6 +204,49 @@ void shutdownRuntimeLogHandler() {
   }
 }
 
+void configureQuickGraphicsApi(const ConfigManager &config) {
+  const QString envBackend =
+      qEnvironmentVariable("RM_QT_QUICK_BACKEND").trimmed().toLower();
+  bool fromConfig = false;
+  QString requested;
+  QString source;
+  if (ConfigManager::isValidRenderBackend(envBackend)) {
+    requested = envBackend;
+    source = QStringLiteral("RM_QT_QUICK_BACKEND");
+  } else {
+    if (!envBackend.isEmpty()) {
+      qWarning() << "忽略无效的 RM_QT_QUICK_BACKEND:" << envBackend;
+    }
+    requested = config.getRenderBackend(&fromConfig);
+    source = fromConfig ? QStringLiteral("config.json") : QStringLiteral("default");
+  }
+
+  QString selected = requested;
+#ifndef Q_OS_WIN
+  if (selected == QStringLiteral("d3d11")) {
+    qWarning() << "D3D11 仅支持 Windows，按 auto 选择 Qt Quick 渲染后端";
+    selected = QStringLiteral("auto");
+  }
+#endif
+  if (selected == QStringLiteral("auto")) {
+#ifdef Q_OS_WIN
+    selected = QStringLiteral("d3d11");
+#else
+    selected = QStringLiteral("software");
+#endif
+  }
+
+  auto api = QSGRendererInterface::Software;
+  if (selected == QStringLiteral("d3d11")) {
+    api = QSGRendererInterface::Direct3D11;
+  } else if (selected == QStringLiteral("opengl")) {
+    api = QSGRendererInterface::OpenGL;
+  }
+  qInfo().noquote() << QStringLiteral("RM26_RENDER_REQUEST requested=%1 source=%2 selected=%3")
+                           .arg(requested, source, selected);
+  QQuickWindow::setGraphicsApi(api);
+}
+
 } // namespace
 
 /**
@@ -216,15 +260,6 @@ void shutdownRuntimeLogHandler() {
  */
 int main(int argc, char *argv[]) {
   installRuntimeLogHandler();
-
-  // Qt Quick 渲染后端可配置。默认 software 兼容 Docker/X11；
-  // 可通过 RM_QT_QUICK_BACKEND=opengl 切换到硬件加速。
-  const QByteArray quickBackend = qgetenv("RM_QT_QUICK_BACKEND").toLower();
-  if (quickBackend == "opengl") {
-    QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
-  } else {
-    QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
-  }
 
   // [关键] 设置默认 SurfaceFormat 以支持 alpha 通道
   // 必须在 QApplication 创建之前调用，否则 OpenGL 上下文已初始化，设置无效！
@@ -254,6 +289,8 @@ int main(int argc, char *argv[]) {
 
   // 设置全局样式为 "Fusion"
   app.setStyle(QStyleFactory::create("Fusion"));
+
+  configureQuickGraphicsApi(ConfigManager::instance());
 
   // 创建主窗口对象
   // RM::MainWindow 是2025赛季及以后版本的主界面类

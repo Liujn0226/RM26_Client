@@ -42,9 +42,7 @@ private slots:
   }
 
   void testTacticalMapStartsLargeAndMIsScoped() {
-    // MainWindow 使用零延时 single-shot 延后启动服务。保持本测试同步执行，
-    // 这样只覆盖 UI 路由，不启动网络、模拟器和视频服务。
-    RM::MainWindow window;
+    RM::MainWindow window(nullptr, /*startBackgroundServices=*/false);
     QWidget *clientTarget = window.centralWidget();
     QVERIFY(clientTarget);
     auto *tacticalPage =
@@ -136,7 +134,7 @@ private slots:
   }
 
   void testDartOcclusionReturnsToMapOnlyTacticalScreen() {
-    RM::MainWindow window;
+    RM::MainWindow window(nullptr, /*startBackgroundServices=*/false);
     QWidget *clientTarget = window.centralWidget();
     QVERIFY(clientTarget);
 
@@ -169,7 +167,7 @@ private slots:
   }
 
   void testTacticalLargeMapSitsBetweenPhasePopupAndTimedEventPopup() {
-    RM::MainWindow window;
+    RM::MainWindow window(nullptr, /*startBackgroundServices=*/false);
     window.resize(1920, 1080);
     window.show();
     QTest::qWait(50);

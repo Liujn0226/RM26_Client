@@ -17,6 +17,8 @@ REQUIRED_ROOT_OBJECTS = (
     "app_settings",
     "window",
     "ui_text",
+    "input",
+    "render",
     "network",
     "video",
     "robots",
@@ -378,6 +380,20 @@ def validate_example_config(payload: object) -> tuple[ConfigIssue, ...]:
     if ui_text is not None:
         for key in REQUIRED_UI_TEXT:
             _string(ui_text, key, issues, path="ui_text")
+
+    input_settings = sections.get("input")
+    if input_settings is not None and input_settings.get("keyboard_mouse_enabled") is not False:
+        issues.append(ConfigIssue(
+            "input:read-only", "input.keyboard_mouse_enabled", "公开示例必须使用布尔值 false"
+        ))
+
+    render = sections.get("render")
+    if render is not None:
+        backend = _string(render, "backend", issues, path="render")
+        if backend is not None and backend not in ("auto", "d3d11", "opengl", "software"):
+            issues.append(ConfigIssue(
+                "render:backend", "render.backend", "必须为 auto、d3d11、opengl 或 software"
+            ))
 
     video_port: int | None = None
     network = sections.get("network")

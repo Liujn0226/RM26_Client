@@ -70,15 +70,20 @@ public:
    * @param gameData 比赛数据指针，用于存储解析后的数据
    * @param parent   Qt 父对象，用于内存管理
    *
+   * @param keyboardMouseEnabled 是否允许上报键鼠控制，启动时读取
+   *
    * @note gameData 不能为 nullptr，否则数据无法更新
    */
-  explicit NetworkManager(GameData *gameData, QObject *parent = nullptr);
+  explicit NetworkManager(GameData *gameData, QObject *parent = nullptr,
+                          bool keyboardMouseEnabled = false);
 
   /**
    * @brief 析构函数
    * @details 调用 stopListening() 关闭套接字，释放资源
    */
   ~NetworkManager();
+
+  bool isKeyboardMouseEnabled() const { return m_keyboardMouseEnabled; }
 
   // --- 连接控制 ---
 
@@ -364,6 +369,7 @@ private:
 
   QUdpSocket *m_udpSocket; ///< UDP 套接字实例
   GameData *m_gameData;    ///< 比赛数据中心指针（不拥有所有权）
+  const bool m_keyboardMouseEnabled;
 
   /**
    * @brief 处理接收到的数据

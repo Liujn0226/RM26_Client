@@ -198,8 +198,10 @@ void dumpMqttEvent(const QString &stage, const QString &topic,
  * @param gameData 比赛数据中心指针
  * @param parent   Qt 父对象
  */
-NetworkManager::NetworkManager(GameData *gameData, QObject *parent)
-    : QObject(parent), m_gameData(gameData) {
+NetworkManager::NetworkManager(GameData *gameData, QObject *parent,
+                               bool keyboardMouseEnabled)
+    : QObject(parent), m_gameData(gameData),
+      m_keyboardMouseEnabled(keyboardMouseEnabled) {
   // 创建 UDP 套接字，设置 this 为父对象以便自动内存管理
   m_udpSocket = new QUdpSocket(this);
   // 环境里可能存在 HTTP/SOCKS 代理；UDP bind 在代理模式下会失败。
@@ -553,6 +555,9 @@ void NetworkManager::sendDartCommand(uint32_t targetId, bool open, bool launchCo
 bool NetworkManager::sendKeyboardMouseControl(
     int mouseX, int mouseY, int mouseZ, bool leftButtonDown,
     bool rightButtonDown, bool midButtonDown, quint32 keyboardValue) {
+  if (!m_keyboardMouseEnabled) {
+    return false;
+  }
 #ifdef RM_HAS_MQTT
   constexpr qint64 kKeyboardMouseMinIntervalMs = 13; // 最高约 75 Hz。
   const bool isNeutralFrame =

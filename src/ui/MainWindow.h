@@ -87,8 +87,10 @@ public:
   /**
    * @brief 构造函数
    * @param parent 父窗口指针
+   * @param startBackgroundServices 是否启动网络、图传和模拟器服务
    */
-  explicit MainWindow(QWidget *parent = nullptr);
+  explicit MainWindow(QWidget *parent = nullptr,
+                      bool startBackgroundServices = true);
 
   Q_INVOKABLE void toggleSettingsPanel();
 

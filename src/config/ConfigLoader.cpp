@@ -12,34 +12,29 @@
 #include <QDebug>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 
 QJsonObject ConfigLoader::load(const QString &path, QString *foundPath) {
   // 尝试在多个位置查找配置文件
-  QStringList searchPaths = {
-      path, QCoreApplication::applicationDirPath() + "/" + path,
-      QCoreApplication::applicationDirPath() + "/../Resources/" +
-          path,    // macOS 应用包
-      "../" + path // 开发环境
-  };
+  QStringList searchPaths{path};
+  if (QDir::isRelativePath(path)) {
+    const QString appDir = QCoreApplication::applicationDirPath();
+    searchPaths << appDir + "/" + path
+                << appDir + "/../Resources/" + path // macOS 应用包
+                << "../" + path; // 开发环境
+  }
 
   QFile file;
-  bool found = false;
-  QString foundFilePath;
-
   for (const QString &p : searchPaths) {
     if (QFile::exists(p)) {
-      file.setFileName(p);
-      found = true;
-      foundFilePath = p;
-      if (foundPath)
-        *foundPath = p;
-      qDebug() << "找到配置文件:" << p;
+      file.setFileName(QFileInfo(p).absoluteFilePath());
+      qDebug() << "找到配置文件:" << file.fileName();
       break;
     }
   }
 
-  if (!found) {
+  if (file.fileName().isEmpty()) {
     qWarning() << "未找到配置文件:" << path;
     return QJsonObject();
   }
@@ -65,5 +60,8 @@ QJsonObject ConfigLoader::load(const QString &path, QString *foundPath) {
     return QJsonObject();
   }
 
+  if (foundPath) {
+    *foundPath = file.fileName();
+  }
   return doc.object();
 }
