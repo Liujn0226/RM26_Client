@@ -9,7 +9,7 @@
     <script src="/vendor/socket.io.min.js" defer></script>
     <script src="/vendor/vue.min.js" defer></script>
     <script src="/map_geometry.js?v=20260809_01" defer></script>
-    <script src="/app.js?v=20260809_01" defer></script>
+    <script src="/app.js?v=20261210_01" defer></script>
 </head>
 
 <body>
@@ -34,7 +34,7 @@
                 <div class="robot-selector">
                     <label>OPERATOR</label>
                     <select v-model="currentRobotId" @change="onCurrentRobotChanged" :disabled="simulationIsActive">
-                        <option v-for="id in robotIds" :key="id" :value="id">{{ getRobotLabel(id) }}</option>
+                        <option v-for="id in operatorRobotIds" :key="id" :value="id">{{ getRobotLabel(id) }}</option>
                     </select>
                 </div>
             </div>

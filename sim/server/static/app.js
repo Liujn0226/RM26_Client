@@ -565,7 +565,12 @@ if (!hasSocketIo || !hasVue) {
         // 从 localStorage 读取当前机器人 ID
         const savedRobotId = localStorage.getItem('currentRobotId');
         if (savedRobotId !== null) {
-            this.currentRobotId = parseInt(savedRobotId) || 1;
+            const robotId = Number(savedRobotId);
+            if (this.operatorRobotIds.includes(robotId)) {
+                this.currentRobotId = robotId;
+            } else {
+                localStorage.setItem('currentRobotId', String(this.currentRobotId));
+            }
         }
         this.syncRobotPathPlanEditorFromInfo(this.robotPathPlanInfo);
         this.$nextTick(() => {
@@ -600,8 +605,10 @@ if (!hasSocketIo || !hasVue) {
 
         socket.on('update', (data) => {
             // 如果后端有 currentRobotId，同步过来
-            if (data.currentRobotId !== undefined && data.currentRobotId !== null) {
-                this.currentRobotId = parseInt(data.currentRobotId);
+            this.robotIds = data.robotIds || this.robotIds;
+            const robotId = Number(data.currentRobotId);
+            if (this.operatorRobotIds.includes(robotId)) {
+                this.currentRobotId = robotId;
             }
 
             const nextGameStatus = Object.assign({}, this.gameStatus, data.gameStatus || {});
@@ -661,7 +668,6 @@ if (!hasSocketIo || !hasVue) {
                 // 同步到按队状态（保持兼容）
                 this.deployStatusByTeam = { red: legacy, blue: legacy };
             }
-            this.robotIds = data.robotIds || this.robotIds;
             this.globalSpecialMechanism = data.globalSpecialMechanism || this.globalSpecialMechanism;
             this.robotInjuryStats = data.robotInjuryStats || this.robotInjuryStats;
             if (!this.isEditingRobotInjuryForm) {
@@ -2687,6 +2693,9 @@ if (!hasSocketIo || !hasVue) {
         }
     },
     computed: {
+        operatorRobotIds() {
+            return this.robotIds.filter(id => Number(id) !== 6 && Number(id) !== 106);
+        },
         simulationState() {
             return this.normalizeSimulationState(this.simulationStatus.state, this.simulationStatus);
         },
