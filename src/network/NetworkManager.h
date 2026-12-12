@@ -364,6 +364,10 @@ private slots:
    */
   void onReadyRead();
 
+#ifdef RM_HAS_MQTT
+  void processMqttMessage(const QString &topic, const QByteArray &payload);
+#endif
+
 private:
   // --- 私有成员 ---
 
@@ -386,13 +390,6 @@ private:
   // --- MQTT 相关私有方法 ---
 
   /**
-   * @brief 处理 MQTT 消息
-   * @param topic 主题名称
-   * @param payload 消息载荷
-   */
-  void processMqttMessage(const QString &topic, const QByteArray &payload);
-
-  /**
    * @brief 解析 CustomByteBlock 数据
    * @param data 原始字节数据
    * @details 解析机器人自定义状态并更新 GameData
@@ -406,11 +403,6 @@ private:
 
   // --- MQTT 成员变量 ---
   MqttManager *m_mqttManager = nullptr; ///< MQTT 客户端管理器
-  bool m_hasMqttGameStatus = false; ///< 是否已有 MQTT 比赛全局状态
-  robomaster::GameStage m_lastMqttStage =
-      robomaster::STAGE_NOT_STARTED; ///< 最近一次 MQTT 比赛阶段
-  quint16 m_lastMqttTimeRemaining = 420; ///< 最近一次 MQTT 阶段剩余时间 (秒)
-  bool m_lastMqttPaused = false;         ///< 最近一次 MQTT 暂停状态
 #endif
 
   qint64 m_lastCommonCommandSentMs = 0;  ///< CommonCommand 最近发送时间戳（ms）

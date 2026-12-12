@@ -352,12 +352,12 @@ bool Protocol::parsePacket(const QByteArray &packet,
     game_robot_HP_t data;
     if (deserialize(payload, data)) {
       // UDP 兜底链路将 0x0003 的“己方视角”血量转为 GlobalUnitStatus。
-      // 客户端再根据 currentRobotId 解释为红/蓝方己方。
+      // 旧封装沿用 #4/#5 表示己方，客户端在旧封装入口按 currentRobotId 解释。
       auto *status = message.mutable_global_unit_status();
       status->set_base_health(data.ally_base_HP);
       status->set_base_status(data.ally_base_HP == 0 ? 3 : 1);
-      status->set_outpost_health(data.ally_outpost_HP);
-      status->set_outpost_status(data.ally_outpost_HP == 0 ? 3 : 1);
+      status->set_outpost_r_health(data.ally_outpost_HP);
+      status->set_outpost_r_status(data.ally_outpost_HP == 0 ? 3 : 1);
       status->add_robot_health(data.ally_1_robot_HP);
       status->add_robot_health(data.ally_2_robot_HP);
       status->add_robot_health(data.ally_3_robot_HP);

@@ -18,6 +18,7 @@
 #include <QVariantMap>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include "PopupStateMachine.h"
 
 static QString getRobotName(int robotId);
@@ -2022,9 +2023,6 @@ void GameData::updateRobotDynamicStatus(const robomaster::RobotDynamicStatus &da
   robot->firerate = static_cast<quint16>(data.last_projectile_fire_rate());
   robot->launchingFrequency =
       static_cast<quint16>(data.last_projectile_fire_rate());
-  robot->currentChassisEnergy =
-      static_cast<quint16>(data.current_chassis_energy());
-  robot->power = robot->currentChassisEnergy;
   robot->bufferEnergy = static_cast<quint16>(data.current_buffer_energy());
   const quint64 currentExperience = data.current_experience();
   const quint64 experienceForUpgrade = data.experience_for_upgrade();
@@ -2465,24 +2463,17 @@ void GameData::simulateDartHit(int team, int targetId) {
 
 void GameData::simulateGameTimeElapse(int seconds) {
   if (seconds <= 0) return;
-  // 走完整 updateGameStatus 路径，与 MQTT GameStatus topic 赛事引擎协议完全一致
-  const int newTime =
-      std::max(0, static_cast<int>(m_gameState.gameTime) - seconds);
-  robomaster::GameStatus status;
-  status.set_current_stage(
-      static_cast<uint32_t>(static_cast<int>(m_gameState.gameProgress)));
-  status.set_stage_countdown_sec(newTime);
-  status.set_stage_elapsed_sec(
-      static_cast<int32_t>(m_gameState.stageElapsed) + seconds);
-  status.set_red_score(m_gameState.redScore);
-  status.set_blue_score(m_gameState.blueScore);
-  status.set_current_round(m_gameState.currentRound);
-  status.set_total_rounds(1); // 模拟器默认单局
-  status.set_is_paused(m_gameState.isPaused);
-  qInfo() << "[Simulator] Game time elapse:"
-          << m_gameState.gameTime << "->" << newTime
-          << "( -" << seconds << "s )  via updateGameStatus (MQTT path)";
-  updateGameStatus(status);
+  const GameStage stage = m_gameState.gameProgress;
+  const int previousTime = m_gameState.gameTime;
+  const int newTime = std::max(0, previousTime - seconds);
+  const qint64 elapsed = static_cast<qint64>(m_gameState.stageElapsed) + seconds;
+  m_gameState.stageElapsed = static_cast<quint16>(
+      std::min<qint64>(elapsed, std::numeric_limits<quint16>::max()));
+  qInfo() << "[Simulator] Game time elapse:" << previousTime << "->" << newTime;
+  applyOfficialGameStateSnapshot(stage, static_cast<quint16>(newTime),
+                                 m_gameState.redScore, m_gameState.blueScore,
+                                 m_gameState.currentRound, m_gameState.isPaused);
+  notifyPeriodicRewards(stage, previousTime);
 }
 
 
@@ -2505,7 +2496,8 @@ QVariantList GameData::runeGroupDeltas() const {
   return list;
 }
 
-void GameData::updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data) {
+void GameData::updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data,
+                                      bool fromLegacyEnvelope) {
   const bool isBluePerspective = m_currentRobotId >= 100;
   const TeamColor allyTeam =
       isBluePerspective ? TeamColor::BLUE : TeamColor::RED;
@@ -2537,18 +2529,22 @@ void GameData::updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data) 
       (data.robot_health_size() == midAllyRoster.size() ||
        data.robot_health_size() >=
            (midAllyRoster.size() + midEnemyRoster.size()));
-  const QList<int> allyRoster = useExtendedRoster
-                                    ? extendedAllyRoster
-                                    : (useMidRoster ? midAllyRoster
-                                                    : compactAllyRoster);
-  const QList<int> enemyRoster = useExtendedRoster
-                                     ? extendedEnemyRoster
-                                     : (useMidRoster ? midEnemyRoster
-                                                     : compactEnemyRoster);
+  QList<int> allyRoster = useExtendedRoster
+                             ? extendedAllyRoster
+                             : (useMidRoster ? midAllyRoster : compactAllyRoster);
+  QList<int> enemyRoster = useExtendedRoster
+                              ? extendedEnemyRoster
+                              : (useMidRoster ? midEnemyRoster : compactEnemyRoster);
+  if (!fromLegacyEnvelope && data.robot_health_size() == 8) {
+    const QList<int> redRoster{1, 3, 4, 7};
+    const QList<int> blueRoster{101, 103, 104, 107};
+    allyRoster = isBluePerspective ? blueRoster : redRoster;
+    enemyRoster = isBluePerspective ? redRoster : blueRoster;
+  }
   const bool hasEnemySnapshot =
       data.robot_health_size() > allyRoster.size() ||
-      data.enemy_base_health() > 0 || data.enemy_outpost_health() > 0 ||
-      data.enemy_base_status() > 0 || data.enemy_outpost_status() > 0 ||
+      data.enemy_base_health() > 0 || data.enemy_base_status() > 0 ||
+      (fromLegacyEnvelope && (data.outpost_b_health() > 0 || data.outpost_b_status() > 0)) ||
       data.total_damage_enemy() > 0;
 
   for (auto &robot : m_robots) {
@@ -2558,28 +2554,30 @@ void GameData::updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data) 
 
   updateBaseHP(allyTeam, static_cast<quint16>(data.base_health()));
   updateBaseStatus(allyTeam, static_cast<quint8>(data.base_status()));
-  // 协议字段 base_shield -> BaseData.virtualShield (proto3 默认 0)
-  if (isBluePerspective) {
-    m_blueBase.virtualShield = static_cast<quint16>(data.base_shield());
-  } else {
-    m_redBase.virtualShield = static_cast<quint16>(data.base_shield());
-  }
-  updateOutpostHP(allyTeam, static_cast<quint16>(data.outpost_health()));
-  updateOutpostStatus(allyTeam, static_cast<quint8>(data.outpost_status()));
-
   if (hasEnemySnapshot) {
     updateBaseHP(enemyTeam, static_cast<quint16>(data.enemy_base_health()));
     updateBaseStatus(enemyTeam, static_cast<quint8>(data.enemy_base_status()));
-    // 敌方虚拟护盾映射
-    if (isBluePerspective) {
-      m_redBase.virtualShield = static_cast<quint16>(data.enemy_base_shield());
-    } else {
-      m_blueBase.virtualShield = static_cast<quint16>(data.enemy_base_shield());
+  }
+
+  if (fromLegacyEnvelope) {
+    auto &allyBase = isBluePerspective ? m_blueBase : m_redBase;
+    allyBase.virtualShield = static_cast<quint16>(data.base_shield());
+    updateOutpostHP(allyTeam, static_cast<quint16>(data.outpost_r_health()));
+    updateOutpostStatus(allyTeam, static_cast<quint8>(data.outpost_r_status()));
+    if (hasEnemySnapshot) {
+      auto &enemyBase = isBluePerspective ? m_redBase : m_blueBase;
+      enemyBase.virtualShield = static_cast<quint16>(data.enemy_base_shield());
+      updateOutpostHP(enemyTeam, static_cast<quint16>(data.outpost_b_health()));
+      updateOutpostStatus(enemyTeam, static_cast<quint8>(data.outpost_b_status()));
     }
-    updateOutpostHP(enemyTeam,
-                    static_cast<quint16>(data.enemy_outpost_health()));
-    updateOutpostStatus(enemyTeam,
-                        static_cast<quint8>(data.enemy_outpost_status()));
+  } else {
+    // 2027 阵地控制状态与旧 HUD 的护盾及重建状态使用不同的定义。
+    if (data.has_outpost_r_health()) {
+      updateOutpostHP(TeamColor::RED, static_cast<quint16>(data.outpost_r_health()));
+    }
+    if (data.has_outpost_b_health()) {
+      updateOutpostHP(TeamColor::BLUE, static_cast<quint16>(data.outpost_b_health()));
+    }
   }
 
   auto applyRobotSnapshot = [this, &data](int topicIndex, int robotId) -> int {
@@ -3027,18 +3025,72 @@ void GameData::updateGameState(const robomaster::GameInfo &data) {
                                  data.is_paused());
   notifyPeriodicRewards(previousStage, previousGameTime);
 }
-//MQTT GameStatus更新
-void GameData::updateGameStatus(const robomaster::GameStatus &data){
-    const GameStage previousStage = m_gameState.gameProgress;
-    const int previousGameTime = m_gameState.gameTime;
-    applyOfficialGameStateSnapshot(
-        static_cast<GameStage>(data.current_stage()),
-        static_cast<quint16>(data.stage_countdown_sec()),
-        static_cast<quint16>(data.red_score()),
-        static_cast<quint16>(data.blue_score()),
-        static_cast<quint8>(data.current_round()),
-        data.is_paused());
-    notifyPeriodicRewards(previousStage, previousGameTime);
+void GameData::updateGameStatus(const robomaster::GameStatus &data) {
+  constexpr auto maxTimeOrScore = std::numeric_limits<quint16>::max();
+  const bool hasStage = data.has_current_stage() &&
+                        data.current_stage() <= robomaster::STAGE_SETTLEMENT;
+  const bool hasCountdown = data.has_stage_countdown_sec() &&
+                            data.stage_countdown_sec() >= 0 &&
+                            data.stage_countdown_sec() <= maxTimeOrScore;
+  const bool hasElapsed = data.has_stage_elapsed_sec() &&
+                          data.stage_elapsed_sec() >= 0 &&
+                          data.stage_elapsed_sec() <= maxTimeOrScore;
+  const bool hasRedScore = data.has_red_score() && data.red_score() <= maxTimeOrScore;
+  const bool hasBlueScore = data.has_blue_score() && data.blue_score() <= maxTimeOrScore;
+  const bool hasRound = data.has_current_round() && data.current_round() > 0 &&
+                        data.current_round() <= std::numeric_limits<quint8>::max();
+  const bool hasPaused = data.has_is_paused();
+
+  const GameStage previousStage = m_gameState.gameProgress;
+  const int previousTime = m_gameState.gameTime;
+  const auto stage = hasStage ? static_cast<GameStage>(data.current_stage())
+                              : previousStage;
+  const auto round = hasRound ? static_cast<quint8>(data.current_round())
+                              : m_gameState.currentRound;
+  const bool inSettlement = stage == GameStage::SETTLEMENT;
+  const bool hasResult = inSettlement && data.has_game_result() &&
+                         data.game_result() <= 2;
+  const bool hasEndReason = inSettlement && data.has_end_reason() &&
+                            data.end_reason() >= 1 && data.end_reason() <= 7;
+  if (!(hasStage || hasCountdown || hasElapsed || hasRedScore || hasBlueScore ||
+        hasRound || hasPaused || data.has_total_rounds() || hasResult || hasEndReason)) {
+    return;
+  }
+
+  if (hasStage) {
+    m_gameState.lastMqttStage = stage;
+    m_gameState.lastMqttStageUpdateTime = QDateTime::currentDateTimeUtc();
+  }
+  if (hasCountdown) {
+    m_gameState.lastMqttCountdownSec = static_cast<quint16>(data.stage_countdown_sec());
+  }
+  if (hasPaused) {
+    m_gameState.lastMqttPaused = data.is_paused();
+  }
+  if (hasElapsed) {
+    m_gameState.stageElapsed = static_cast<quint16>(data.stage_elapsed_sec());
+  }
+  if (data.has_total_rounds()) {
+    m_gameState.totalRounds = data.total_rounds();
+  }
+  if (stage != previousStage || round != m_gameState.currentRound) {
+    m_gameState.settlementResult.reset();
+    m_gameState.settlementEndReason.reset();
+  }
+  if (hasResult) {
+    m_gameState.settlementResult = data.game_result();
+  }
+  if (hasEndReason) {
+    m_gameState.settlementEndReason = data.end_reason();
+  }
+
+  applyOfficialGameStateSnapshot(
+      stage,
+      hasCountdown ? *m_gameState.lastMqttCountdownSec : m_gameState.gameTime,
+      hasRedScore ? static_cast<quint16>(data.red_score()) : m_gameState.redScore,
+      hasBlueScore ? static_cast<quint16>(data.blue_score()) : m_gameState.blueScore,
+      round, hasPaused ? *m_gameState.lastMqttPaused : m_gameState.isPaused);
+  notifyPeriodicRewards(previousStage, previousTime);
 }
 
 void GameData::updateGlobalLogisticsStatus(
@@ -3578,7 +3630,7 @@ void GameData::processProtocolData(
     updateVideoControl(message.video_ctrl());
     break;
   case robomaster::RoboMasterMessage::kGlobalUnitStatus:
-    updateGlobalUnitStatus(message.global_unit_status());
+    updateGlobalUnitStatus(message.global_unit_status(), true);
     break;
   case robomaster::RoboMasterMessage::kInternalStatus:
     updateGlobalUnitStatusInternal(message.internal_status());

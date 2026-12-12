@@ -127,6 +127,26 @@ private slots:
     }
   }
 
+  void test2027KeyboardMouseKeepsExplicitFalse() {
+    robomaster::KeyboardMouseControl control;
+    QVERIFY(!control.has_left_button_down());
+    QVERIFY(control.SerializeAsString().empty());
+    control.set_left_button_down(false);
+    QVERIFY(control.has_left_button_down());
+    QCOMPARE(QByteArray::fromStdString(control.SerializeAsString()),
+             QByteArray::fromHex("2000"));
+  }
+
+  void test2027GlobalUnitStatusControlPointWireTags() {
+    robomaster::GlobalUnitStatus status;
+    const auto wire = QByteArray::fromHex("7800800102");
+    QVERIFY(status.ParseFromArray(wire.constData(), wire.size()));
+    QVERIFY(status.has_total_cp_ally());
+    QCOMPARE(status.total_cp_ally(), 0u);
+    QCOMPARE(status.total_cp_enemy(), 2u);
+    QCOMPARE(QByteArray::fromStdString(status.SerializeAsString()), wire);
+  }
+
   void testAirSupportStatusSyncIncludesLaserFields() {
     robomaster::AirSupportStatusSync original;
     original.set_airsupport_status(1);

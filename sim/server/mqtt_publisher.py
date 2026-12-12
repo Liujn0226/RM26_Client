@@ -849,82 +849,28 @@ class MQTTPublisher:
         blue_base_health = int(
             status.get("blue_base_health", status.get("base_health", 5000))
         )
-        # 直接使用设置的outpost_status，而不是根据血量计算
-        red_outpost_status = int(
-            status.get("red_outpost_status",
-                       3 if status.get("red_outpost_destroyed", red_outpost_health <= 0) else 1)
-        )
-        blue_outpost_status = int(
-            status.get("blue_outpost_status",
-                       3 if status.get("blue_outpost_destroyed", blue_outpost_health <= 0) else 1)
-        )
         red_base_status = int(status.get("red_base_status", status.get("base_status", 0)))
-        blue_base_status = int(
-            status.get("blue_base_status", status.get("base_status", 0))
-        )
-        red_base_shield = int(
-            status.get("red_base_shield", status.get("base_shield", 0))
-        )
-        blue_base_shield = int(
-            status.get("blue_base_shield", status.get("base_shield", 0))
-        )
+        blue_base_status = int(status.get("blue_base_status", status.get("base_status", 0)))
         total_damage_red = int(status.get("total_damage_red", 0))
         total_damage_blue = int(status.get("total_damage_blue", 0))
 
         is_blue_perspective = int(self.current_robot_id or 1) >= 100
-        # 己方和敌方各补齐到 5 台机器人，使客户端采用中型阵容（5+5），
-        # 避免把紧凑阵容（3+3）误判为仅己方的扩展阵容。
-        # 红方编号为 {1,2,3,4,7}，蓝方编号为 {101,102,103,104,107}。
-        if is_blue_perspective:
-            ally_base_health = blue_base_health
-            ally_base_status = blue_base_status
-            ally_base_shield = blue_base_shield
-            ally_outpost_health = blue_outpost_health
-            ally_outpost_status = blue_outpost_status
-            enemy_base_health = red_base_health
-            enemy_base_status = red_base_status
-            enemy_base_shield = red_base_shield
-            enemy_outpost_health = red_outpost_health
-            enemy_outpost_status = red_outpost_status
-            ally_robot_health, ally_robot_bullets = (
-                self._build_protocol_global_unit_robot_values(state, "blue")
-            )
-            enemy_robot_health, _ = self._build_protocol_global_unit_robot_values(
-                state, "red"
-            )
-            total_damage_ally = total_damage_blue
-            total_damage_enemy = total_damage_red
-        else:
-            ally_base_health = red_base_health
-            ally_base_status = red_base_status
-            ally_base_shield = red_base_shield
-            ally_outpost_health = red_outpost_health
-            ally_outpost_status = red_outpost_status
-            enemy_base_health = blue_base_health
-            enemy_base_status = blue_base_status
-            enemy_base_shield = blue_base_shield
-            enemy_outpost_health = blue_outpost_health
-            enemy_outpost_status = blue_outpost_status
-            ally_robot_health, ally_robot_bullets = (
-                self._build_protocol_global_unit_robot_values(state, "red")
-            )
-            enemy_robot_health, _ = self._build_protocol_global_unit_robot_values(
-                state, "blue"
-            )
-            total_damage_ally = total_damage_red
-            total_damage_enemy = total_damage_blue
+        ally_team, enemy_team = ("blue", "red") if is_blue_perspective else ("red", "blue")
+        ally_robot_health, ally_robot_bullets = (
+            self._build_protocol_global_unit_robot_values(state, ally_team)
+        )
+        enemy_robot_health, _ = self._build_protocol_global_unit_robot_values(
+            state, enemy_team
+        )
 
         msg = pb.GlobalUnitStatus()
-        msg.base_health = ally_base_health
-        msg.base_status = ally_base_status
-        msg.base_shield = ally_base_shield
-        msg.outpost_health = ally_outpost_health
-        msg.outpost_status = ally_outpost_status
-        msg.enemy_base_health = enemy_base_health
-        msg.enemy_base_status = enemy_base_status
-        msg.enemy_base_shield = enemy_base_shield
-        msg.enemy_outpost_health = enemy_outpost_health
-        msg.enemy_outpost_status = enemy_outpost_status
+        msg.base_health = blue_base_health if is_blue_perspective else red_base_health
+        msg.base_status = blue_base_status if is_blue_perspective else red_base_status
+        msg.enemy_base_health = red_base_health if is_blue_perspective else blue_base_health
+        msg.enemy_base_status = red_base_status if is_blue_perspective else blue_base_status
+        msg.outpost_R_health = red_outpost_health
+        msg.outpost_B_health = blue_outpost_health
+        # 旧模拟器的护盾数值和重建状态与 2027 阵地控制状态定义不同。
 
         for hp in ally_robot_health:
             msg.robot_health.append(int(hp))
@@ -935,8 +881,8 @@ class MQTTPublisher:
         for bullets in ally_robot_bullets:
             msg.robot_bullets.append(int(bullets))
 
-        msg.total_damage_ally = total_damage_ally
-        msg.total_damage_enemy = total_damage_enemy
+        msg.total_damage_ally = total_damage_blue if is_blue_perspective else total_damage_red
+        msg.total_damage_enemy = total_damage_red if is_blue_perspective else total_damage_blue
 
         self._publish("GlobalUnitStatus", msg.SerializeToString())
 
@@ -1132,8 +1078,8 @@ class MQTTPublisher:
     @staticmethod
     def _global_unit_protocol_robot_ids(team_name: str):
         if str(team_name).strip().lower() == "blue":
-            return [101, 102, 103, 104, 106, 107]
-        return [1, 2, 3, 4, 6, 7]
+            return [101, 103, 104, 107]
+        return [1, 3, 4, 7]
 
     @staticmethod
     def _global_unit_protocol_robot_aliases(protocol_robot_id: int):
@@ -1253,9 +1199,6 @@ class MQTTPublisher:
         msg.last_projectile_fire_rate = max(
             0.0, float(dynamic_status.get("last_projectile_fire_rate", 0.0))
         )
-        msg.current_chassis_energy = max(
-            0, int(dynamic_status.get("current_chassis_energy", 0))
-        )
         msg.current_buffer_energy = max(
             0, int(dynamic_status.get("current_buffer_energy", 0))
         )
@@ -1299,9 +1242,8 @@ class MQTTPublisher:
         )
         msg.capacitor = max(0, int(module_status.get("capacitor", 1)))
         msg.main_controller = max(0, int(module_status.get("main_controller", 1)))
-        msg.laser_detection_module = max(
-            0, int(module_status.get("laser_detection_module", 1))
-        )
+        if "modular_42mm" in module_status:
+            msg.modular_42mm = int(module_status["modular_42mm"])
         self._publish("RobotModuleStatus", msg.SerializeToString())
 
     def publish_robot_module_status(self, state: Optional[dict] = None):

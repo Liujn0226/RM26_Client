@@ -86,14 +86,14 @@ void TestMqttParsing::testMqttParsing() {
     robomaster::GlobalUnitStatus msg;
     msg.set_base_health(4000);
     msg.set_base_status(1);
-    msg.set_base_shield(100);
-    msg.set_outpost_health(1000);
-    msg.set_outpost_status(0);
+    msg.set_base_shield(1);
+    msg.set_outpost_r_health(1000);
+    msg.set_outpost_r_status(1);
     msg.set_enemy_base_health(3000);
     msg.set_enemy_base_status(1);
-    msg.set_enemy_base_shield(50);
-    msg.set_enemy_outpost_health(800);
-    msg.set_enemy_outpost_status(0);
+    msg.set_enemy_base_shield(1);
+    msg.set_outpost_b_health(800);
+    msg.set_outpost_b_status(4);
     msg.add_robot_health(500);
     msg.add_robot_bullets(50);
     msg.set_total_damage_ally(1200);
@@ -112,7 +112,6 @@ void TestMqttParsing::testMqttParsing() {
     msg.set_current_health(250);
     msg.set_current_heat(10.5f);
     msg.set_last_projectile_fire_rate(5.0f);
-    msg.set_current_chassis_energy(80);
     msg.set_current_buffer_energy(40);
     msg.set_current_experience(200);
     msg.set_experience_for_upgrade(500);

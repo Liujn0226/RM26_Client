@@ -1,5 +1,6 @@
 #include "core/GameData.h"
 #include "core/GameConstants.h"
+#include "network/NetworkManager.h"
 #include "network/Protocol.h"
 #include "robomaster.pb.h"
 #include <QtTest>
@@ -213,6 +214,87 @@ private slots:
     QCOMPARE(gameData.getCurrentStage(), GameStage::BATTLE);
     QCOMPARE(gameData.getGameTime(), 300);
   }
+
+#ifdef RM_HAS_MQTT
+  void testMqttGameStatusMergesOnlyValidPresentFields() {
+    GameData gameData;
+    RM::NetworkManager networkManager(&gameData);
+    const GameState &state = gameData.getGameState();
+    const QString topic = QStringLiteral("GameStatus");
+    const auto receive = [&](const QByteArray &payload) {
+      return QMetaObject::invokeMethod(&networkManager, "processMqttMessage",
+                                       Qt::DirectConnection, Q_ARG(QString, topic),
+                                       Q_ARG(QByteArray, payload));
+    };
+
+    QVERIFY(!state.lastMqttStage.has_value());
+    QVERIFY(!state.lastMqttStageUpdateTime.isValid());
+    const auto initialUpdate = state.lastUpdateTime;
+    QVERIFY(receive(QByteArray()));
+    QCOMPARE(state.lastUpdateTime, initialUpdate);
+    QVERIFY(!state.lastMqttStage.has_value());
+    QVERIFY(!state.lastMqttPaused.has_value());
+    QVERIFY(!state.lastMqttCountdownSec.has_value());
+
+    // COUNTDOWN, 5 seconds left, 2 seconds elapsed, paused, round 2, scores 7:9.
+    QVERIFY(receive(QByteArray::fromHex("2803300538024001080218072009")));
+    QCOMPARE(state.gameProgress, GameStage::COUNTDOWN);
+    QVERIFY(state.lastMqttStage.has_value());
+    QCOMPARE(*state.lastMqttStage, GameStage::COUNTDOWN);
+    QVERIFY(state.isPaused);
+    QCOMPARE(state.gameTime, 5);
+    QCOMPARE(state.stageElapsed, 2);
+    QCOMPARE(state.currentRound, 2);
+    QCOMPARE(state.redScore, 7);
+    QCOMPARE(state.blueScore, 9);
+    const auto countdownStageUpdate = state.lastMqttStageUpdateTime;
+    QVERIFY(countdownStageUpdate.isValid());
+    QTest::qWait(25);
+
+    // Explicit false with all other fields omitted.
+    QVERIFY(receive(QByteArray::fromHex("4000")));
+    QVERIFY(!state.isPaused);
+    QVERIFY(state.lastMqttPaused.has_value());
+    QVERIFY(!*state.lastMqttPaused);
+    QCOMPARE(state.gameProgress, GameStage::COUNTDOWN);
+    QCOMPARE(state.lastMqttStageUpdateTime, countdownStageUpdate);
+    QCOMPARE(state.gameTime, 5);
+    QCOMPARE(state.redScore, 7);
+    QCOMPARE(state.blueScore, 9);
+
+    // A valid prefix followed by a truncated field must be discarded as a unit.
+    const auto beforeDiscard = state.lastUpdateTime;
+    QVERIFY(receive(QByteArray::fromHex("400128")));
+    QVERIFY(receive(QByteArray::fromHex("2863")));
+    QVERIFY(receive(QByteArray()));
+    QCOMPARE(state.lastUpdateTime, beforeDiscard);
+    QVERIFY(!state.isPaused);
+    QCOMPARE(state.gameProgress, GameStage::COUNTDOWN);
+
+    // Invalid stage 99, but explicit zeroes for countdown, elapsed and red score.
+    QVERIFY(receive(QByteArray::fromHex("2863300038001800")));
+    QCOMPARE(state.gameProgress, GameStage::COUNTDOWN);
+    QCOMPARE(*state.lastMqttStage, GameStage::COUNTDOWN);
+    QCOMPARE(state.lastMqttStageUpdateTime, countdownStageUpdate);
+    QCOMPARE(state.gameTime, 0);
+    QCOMPARE(state.stageElapsed, 0);
+    QCOMPARE(state.redScore, 0);
+    QCOMPARE(state.blueScore, 9);
+    QCOMPARE(state.currentRound, 2);
+
+    QVERIFY(receive(QByteArray::fromHex("2800")));
+    QCOMPARE(state.gameProgress, GameStage::NOT_STARTED);
+    QCOMPARE(*state.lastMqttStage, GameStage::NOT_STARTED);
+    QVERIFY(state.lastMqttStageUpdateTime > countdownStageUpdate);
+
+    QVERIFY(receive(QByteArray::fromHex("2804")));
+    QCOMPARE(state.gameProgress, GameStage::BATTLE);
+    QCOMPARE(*state.lastMqttStage, GameStage::BATTLE);
+    const auto battleStageUpdate = state.lastMqttStageUpdateTime;
+    gameData.simulateGameTimeElapse(1);
+    QCOMPARE(state.lastMqttStageUpdateTime, battleStageUpdate);
+  }
+#endif
 
   void testDetermineWinnerUsesBattleToSettlementScoreDelta() {
     GameData gameData;
@@ -944,30 +1026,30 @@ private slots:
     status.set_base_status(2);
 
     // 首包只建立基线，即使已经展开也不补播。
-    gameData.updateGlobalUnitStatus(status);
+    gameData.updateGlobalUnitStatus(status, true);
     QCOMPARE(armorOpenedSpy.count(), 0);
     QCOMPARE(gameData.getRedBase().status, static_cast<quint8>(2));
     QCOMPARE(gameData.getRedBase().virtualShield, static_cast<quint16>(100));
 
     // 周期性重复快照不应重复触发。
-    gameData.updateGlobalUnitStatus(status);
+    gameData.updateGlobalUnitStatus(status, true);
     QCOMPARE(armorOpenedSpy.count(), 0);
 
     status.set_base_status(1);
-    gameData.updateGlobalUnitStatus(status);
+    gameData.updateGlobalUnitStatus(status, true);
     QCOMPARE(armorOpenedSpy.count(), 0);
 
     status.set_base_status(2);
-    gameData.updateGlobalUnitStatus(status);
+    gameData.updateGlobalUnitStatus(status, true);
     QCOMPARE(armorOpenedSpy.count(), 1);
 
-    gameData.updateGlobalUnitStatus(status);
+    gameData.updateGlobalUnitStatus(status, true);
     QCOMPARE(armorOpenedSpy.count(), 1);
 
     status.set_base_status(0);
-    gameData.updateGlobalUnitStatus(status);
+    gameData.updateGlobalUnitStatus(status, true);
     status.set_base_status(2);
-    gameData.updateGlobalUnitStatus(status);
+    gameData.updateGlobalUnitStatus(status, true);
     QCOMPARE(armorOpenedSpy.count(), 2);
 
     // 原有基地状态通知仍按状态变化发送。
@@ -1018,14 +1100,53 @@ private slots:
     status.set_base_health(5000);
     status.set_base_shield(75);
     status.set_base_status(1);
-    gameData.updateGlobalUnitStatus(status);
+    gameData.updateGlobalUnitStatus(status, true);
     QCOMPARE(armorOpenedSpy.count(), 0);
 
     status.set_base_status(2);
-    gameData.updateGlobalUnitStatus(status);
+    gameData.updateGlobalUnitStatus(status, true);
     QCOMPARE(armorOpenedSpy.count(), 1);
     QCOMPARE(gameData.getBlueBase().status, static_cast<quint8>(2));
     QCOMPARE(gameData.getBlueBase().virtualShield, static_cast<quint16>(75));
+  }
+
+  void test2027GlobalUnitStatusUsesFixedOutpostsAndFourRobotSlotsPerTeam() {
+    for (const quint8 perspective : {1, 101}) {
+      GameData gameData;
+      gameData.setCurrentRobotId(perspective);
+      robomaster::GlobalUnitStatus status;
+      status.set_outpost_r_health(1110);
+      status.set_outpost_b_health(910);
+      status.set_outpost_r_status(4);
+      status.set_outpost_b_status(3);
+      status.set_base_shield(2);
+      for (int hp = 101; hp <= 108; ++hp) {
+        status.add_robot_health(hp);
+      }
+
+      gameData.updateGlobalUnitStatus(status);
+      QCOMPARE(gameData.getRedOutpost().currentHP, 1110u);
+      QCOMPARE(gameData.getBlueOutpost().currentHP, 910u);
+      QVERIFY(!gameData.getRedOutpost().isDestroyed);
+      QVERIFY(!gameData.getBlueOutpost().isDestroyed);
+      QCOMPARE(gameData.getRedBase().virtualShield, 0u);
+      QCOMPARE(gameData.getBlueBase().virtualShield, 0u);
+      const bool blue = perspective == 101;
+      const QList<int> ids = blue ? QList<int>{101, 103, 104, 107, 1, 3, 4, 7}
+                                 : QList<int>{1, 3, 4, 7, 101, 103, 104, 107};
+      for (int i = 0; i < ids.size(); ++i) {
+        const auto *robot = gameData.getRobotById(static_cast<quint8>(ids.at(i)));
+        QVERIFY(robot != nullptr);
+        QVERIFY(robot->hasTabGlobalSnapshot);
+        QCOMPARE(robot->tabGlobalCurrentHP, 101 + i);
+      }
+
+      status.clear_outpost_r_health();
+      status.set_outpost_b_health(0);
+      gameData.updateGlobalUnitStatus(status);
+      QCOMPARE(gameData.getRedOutpost().currentHP, 1110u);
+      QCOMPARE(gameData.getBlueOutpost().currentHP, 0u);
+    }
   }
 
   void testAllyBaseArmorOpenedIsSuppressedBeforeBattle() {

@@ -25,6 +25,7 @@
 #include <QTimer>
 #include <QVariant>
 #include <QtGlobal>
+#include <optional>
 
 namespace robomaster {
 class RobotStatus;
@@ -390,6 +391,14 @@ struct GameState {
   quint64 syncTimeStamp;    // 同步时间戳 (用于比赛时间校准)
   QString currentEvent;     // 当前事件描述文本
   QDateTime lastUpdateTime; // 最后更新时间
+  // 仅由收到的有效 GameStatus 字段更新，供 UDP 兜底和阶段时效检查使用。
+  std::optional<GameStage> lastMqttStage;
+  QDateTime lastMqttStageUpdateTime;
+  std::optional<quint16> lastMqttCountdownSec;
+  std::optional<bool> lastMqttPaused;
+  std::optional<quint32> totalRounds;
+  std::optional<quint32> settlementResult;
+  std::optional<quint32> settlementEndReason;
 
   GameState()
       : gameType(1), gameProgress(GameStage::NOT_STARTED), gameTime(420),
@@ -1042,7 +1051,8 @@ public:
   void updateRobotModuleStatus(const robomaster::RobotModuleStatus &data); // 新增：模块在线状态更新
 
   void updateOutpostHealth(TeamColor team, quint16 currentHP);
-  void updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data);
+  void updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data,
+                              bool fromLegacyEnvelope = false);
   void updateGlobalUnitStatusInternal(const robomaster::GlobalUnitStatusInternal &data);
 
   //更新机器人Static和Dynamic状态

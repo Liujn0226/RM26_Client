@@ -927,18 +927,22 @@ void NetworkManager::processData(const QByteArray &data) {
             // 解析到有效消息时记录时间戳和 payload 类型，用于端到端延时对比
             qInfo() << "[RespawnDebug] NetworkManager: parsePacket OK ts=" << QDateTime::currentMSecsSinceEpoch()
               << "payload_case=" << static_cast<int>(message.payload_case());
+#ifdef RM_HAS_MQTT
       if (message.has_game_info()) {
         auto *gameInfo = message.mutable_game_info();
-#ifdef RM_HAS_MQTT
-        if (m_hasMqttGameStatus) {
-          // MQTT GameStatus 存在时以 MQTT 为准，否则允许 UDP 兜底
-          // 自己驱动阶段/计时变化。
-          gameInfo->set_stage(m_lastMqttStage);
-          gameInfo->set_time_remaining(m_lastMqttTimeRemaining);
-          gameInfo->set_is_paused(m_lastMqttPaused);
+        const auto &state = m_gameData->getGameState();
+        // 仅已确认的 MQTT 字段优先，其余字段继续使用 UDP 数据。
+        if (state.lastMqttStage.has_value()) {
+          gameInfo->set_stage(static_cast<robomaster::GameStage>(*state.lastMqttStage));
         }
-#endif
+        if (state.lastMqttCountdownSec.has_value()) {
+          gameInfo->set_time_remaining(*state.lastMqttCountdownSec);
+        }
+        if (state.lastMqttPaused.has_value()) {
+          gameInfo->set_is_paused(*state.lastMqttPaused);
+        }
       }
+#endif
       m_gameData->processProtocolData(message);
     }
   } else {
@@ -1054,32 +1058,26 @@ void NetworkManager::processMqttMessage(const QString &topic,
   // 根据 Topic 解析对应的 Protobuf 消息
   if (topic == "GameStatus") {
     robomaster::GameStatus msg;
-    if (msg.ParseFromArray(payload.data(), payload.size())) {
-      const auto stage =
-          static_cast<robomaster::GameStage>(msg.current_stage());
-      const quint16 timeRemaining = static_cast<quint16>(msg.stage_countdown_sec());
-      const bool isPaused = msg.is_paused();
-
-      m_hasMqttGameStatus = true;
-      m_lastMqttStage = stage;
-      m_lastMqttTimeRemaining = timeRemaining;
-      m_lastMqttPaused = isPaused;
-
-      dumpMqttEvent(
-          QStringLiteral("parsed"), topic, payload, m_gameData,
-          QStringLiteral("GameStatus current_stage=%1 countdown=%2 paused=%3")
-              .arg(msg.current_stage())
-              .arg(msg.stage_countdown_sec())
-              .arg(msg.is_paused()),
-          QJsonObject{{QStringLiteral("current_stage"),
-                       static_cast<int>(msg.current_stage())},
-                      {QStringLiteral("stage_countdown_sec"),
-                       static_cast<int>(msg.stage_countdown_sec())},
-                      {QStringLiteral("stage_elapsed_sec"),
-                       static_cast<int>(msg.stage_elapsed_sec())},
-                      {QStringLiteral("is_paused"), msg.is_paused()}});
-      m_gameData->updateGameStatus(msg);
+    if (!msg.ParseFromArray(payload.constData(), payload.size())) {
+      return;
     }
+
+    QJsonObject fields;
+    if (msg.has_current_stage()) {
+      fields.insert(QStringLiteral("current_stage"), static_cast<qint64>(msg.current_stage()));
+    }
+    if (msg.has_stage_countdown_sec()) {
+      fields.insert(QStringLiteral("stage_countdown_sec"), msg.stage_countdown_sec());
+    }
+    if (msg.has_stage_elapsed_sec()) {
+      fields.insert(QStringLiteral("stage_elapsed_sec"), msg.stage_elapsed_sec());
+    }
+    if (msg.has_is_paused()) {
+      fields.insert(QStringLiteral("is_paused"), msg.is_paused());
+    }
+    dumpMqttEvent(QStringLiteral("parsed"), topic, payload, m_gameData,
+                  QStringLiteral("GameStatus"), fields);
+    m_gameData->updateGameStatus(msg);
   } else if (topic == "GlobalUnitStatus") {
       robomaster::GlobalUnitStatus msg;
       if (msg.ParseFromArray(payload.data(), payload.size())) {
@@ -1104,18 +1102,18 @@ void NetworkManager::processMqttMessage(const QString &topic,
                          static_cast<int>(msg.base_health())},
                         {QStringLiteral("enemy_base_health"),
                          static_cast<int>(msg.enemy_base_health())},
-                        {QStringLiteral("outpost_health"),
-                         static_cast<int>(msg.outpost_health())},
-                        {QStringLiteral("enemy_outpost_health"),
-                         static_cast<int>(msg.enemy_outpost_health())},
+                        {QStringLiteral("outpost_R_health"),
+                         static_cast<int>(msg.outpost_r_health())},
+                        {QStringLiteral("outpost_B_health"),
+                         static_cast<int>(msg.outpost_b_health())},
                         {QStringLiteral("base_status"),
                          static_cast<int>(msg.base_status())},
                         {QStringLiteral("enemy_base_status"),
                          static_cast<int>(msg.enemy_base_status())},
-                        {QStringLiteral("outpost_status"),
-                         static_cast<int>(msg.outpost_status())},
-                        {QStringLiteral("enemy_outpost_status"),
-                         static_cast<int>(msg.enemy_outpost_status())},
+                        {QStringLiteral("outpost_R_status"),
+                         static_cast<int>(msg.outpost_r_status())},
+                        {QStringLiteral("outpost_B_status"),
+                         static_cast<int>(msg.outpost_b_status())},
                         {QStringLiteral("base_shield"),
                          static_cast<int>(msg.base_shield())},
                         {QStringLiteral("enemy_base_shield"),
@@ -1130,16 +1128,16 @@ void NetworkManager::processMqttMessage(const QString &topic,
         for (int i = 0; i < msg.robot_bullets_size(); ++i) rBul << QString::number(msg.robot_bullets(i));
         qInfo().noquote()
             << QStringLiteral("[GlobalUnitStatus] base_hp=%1 base_status=%2 base_shield=%3 "
-                              "outpost_hp=%4 outpost_status=%5 "
+                              "outpost_R_hp=%4 outpost_R_status=%5 "
                               "enemy_base_hp=%6 enemy_base_status=%7 enemy_base_shield=%8 "
-                              "enemy_outpost_hp=%9 enemy_outpost_status=%10 "
+                              "outpost_B_hp=%9 outpost_B_status=%10 "
                               "robot_hp=[%11] robot_bullets=[%12] "
                               "dmg_ally=%13 dmg_enemy=%14")
                    .arg(msg.base_health()).arg(msg.base_status())
-                   .arg(msg.base_shield()).arg(msg.outpost_health())
-                   .arg(msg.outpost_status()).arg(msg.enemy_base_health())
+                   .arg(msg.base_shield()).arg(msg.outpost_r_health())
+                   .arg(msg.outpost_r_status()).arg(msg.enemy_base_health())
                    .arg(msg.enemy_base_status()).arg(msg.enemy_base_shield())
-                   .arg(msg.enemy_outpost_health()).arg(msg.enemy_outpost_status())
+                   .arg(msg.outpost_b_health()).arg(msg.outpost_b_status())
                    .arg(rHp.join(QStringLiteral(",")))
                    .arg(rBul.join(QStringLiteral(",")))
                    .arg(msg.total_damage_ally()).arg(msg.total_damage_enemy());
@@ -1161,22 +1159,6 @@ void NetworkManager::processMqttMessage(const QString &topic,
                        static_cast<int>(msg.tech_level())},
                       {QStringLiteral("encryption_level"),
                        static_cast<int>(msg.encryption_level())}});
-            robomaster::GameInfo gameInfo;
-      const bool isBluePerspective = m_gameData->getMyRobotId() >= 100;
-      gameInfo.set_stage(m_lastMqttStage);
-      gameInfo.set_time_remaining(m_lastMqttTimeRemaining);
-      gameInfo.set_is_paused(m_lastMqttPaused);
-      gameInfo.set_current_round(static_cast<uint32_t>(m_gameData->currentRound()));
-      gameInfo.set_red_score(static_cast<uint32_t>(m_gameData->redScore()));
-      gameInfo.set_blue_score(static_cast<uint32_t>(m_gameData->blueScore()));
-      gameInfo.set_red_economy(static_cast<uint32_t>(m_gameData->redEconomy()));
-      gameInfo.set_blue_economy(static_cast<uint32_t>(m_gameData->blueEconomy()));
-      if (isBluePerspective) {
-        gameInfo.set_blue_economy(msg.remaining_economy());
-      } else {
-        gameInfo.set_red_economy(msg.remaining_economy());
-      }
-      m_gameData->updateGameState(gameInfo);
       m_gameData->updateGlobalLogisticsStatus(msg);
     }
   } else if (topic == "GlobalSpecialMechanism") {
@@ -1255,13 +1237,11 @@ void NetworkManager::processMqttMessage(const QString &topic,
                        msg.can_remote_ammo()}});
       qInfo().noquote()
           << QStringLiteral("[RobotDynamicStatus] hp=%1 heat=%2 fire_rate=%3 "
-                            "chassis_energy=%4 buf_energy=%5 "
-                            "exp=%6 exp_up=%7 fired=%8 ammo=%9 "
-                            "out_of_combat=%10 combat_countdown=%11 "
-                            "remote_heal=%12 remote_ammo=%13")
+                            "buf_energy=%4 exp=%5 exp_up=%6 fired=%7 ammo=%8 "
+                            "out_of_combat=%9 combat_countdown=%10 "
+                            "remote_heal=%11 remote_ammo=%12")
                  .arg(msg.current_health()).arg(msg.current_heat())
                  .arg(msg.last_projectile_fire_rate())
-                 .arg(msg.current_chassis_energy())
                  .arg(msg.current_buffer_energy())
                  .arg(msg.current_experience()).arg(msg.experience_for_upgrade())
                  .arg(msg.total_projectiles_fired()).arg(msg.remaining_ammo())
