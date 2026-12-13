@@ -397,6 +397,7 @@ struct GameState {
   std::optional<quint16> lastMqttCountdownSec;
   std::optional<bool> lastMqttPaused;
   std::optional<quint32> totalRounds;
+  bool mqttSettlement = false;  // 当前局的结算由 MQTT GameStatus 确认。
   std::optional<quint32> settlementResult;
   std::optional<quint32> settlementEndReason;
 
@@ -1500,9 +1501,14 @@ private:
   BuffPointData *findBuffPointById(quint8 pointId);
   ModuleStatusData *findModuleByName(const QString &moduleName);
   QVariantMap normalizeRobotRespawnStatus(const QVariantMap &status) const; // 归一化复活状态增量字段
-  void applyOfficialGameStateSnapshot(GameStage stage, quint16 remainingTime,
-                                      quint16 redScore, quint16 blueScore,
-                                      quint8 currentRound, bool isPaused);
+  struct MqttSettlementUpdate {
+    std::optional<quint32> result;
+    std::optional<quint32> endReason;
+  };
+  void applyOfficialGameStateSnapshot(
+      GameStage stage, quint16 remainingTime, quint16 redScore, quint16 blueScore,
+      quint8 currentRound, bool isPaused,
+      std::optional<MqttSettlementUpdate> settlement = std::nullopt);
   void updateBattleScoreBaseline(GameStage previousStage, GameStage nextStage,
                                  quint16 redScore, quint16 blueScore,
                                  quint8 currentRound);

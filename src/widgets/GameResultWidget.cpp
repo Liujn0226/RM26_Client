@@ -62,7 +62,7 @@ public:
 GameResultWidget::GameResultWidget(QWidget *parent)
     : QWidget(parent)
     , m_result(Draw)
-    , m_reason(TimeUp)
+    , m_reason(UnknownReason)
     , m_redScore(0)
     , m_blueScore(0)
     , m_round(1)
@@ -235,8 +235,8 @@ void GameResultWidget::showResult(GameResult result, WinReason reason)
         m_frameTimer->start(10);
     }
 
-    // 根据外部开关播放结算音效。
-    if (m_playVictoryOnShow) {
+    // 等待裁判结果时只展示面板。
+    if (m_playVictoryOnShow && result != AwaitingResult) {
         if (m_victorySound->source().isValid()) {
             m_victorySound->play();
         }
@@ -244,6 +244,39 @@ void GameResultWidget::showResult(GameResult result, WinReason reason)
 
     // 获取焦点后才能响应关闭和音效快捷键。
     setFocus();
+}
+
+void GameResultWidget::updateResult(GameResult result, WinReason reason)
+{
+    if (result != m_result) {
+        if (!isHidden() && result != AwaitingResult) {
+            showResult(result, reason);
+            return;
+        }
+        m_scaleAnimation->stop();
+        m_frameTimer->stop();
+        m_currentFramePixmap = QPixmap();
+        m_showStats = true;
+        m_result = result;
+        resizeToScaledContent();
+    }
+    m_reason = reason;
+    update();
+}
+
+QString GameResultWidget::endReasonText() const
+{
+    switch (m_reason) {
+    case BaseDestroyed: return tr("基地被摧毁");
+    case ControlProgress: return tr("控制度");
+    case TotalAttackDamage: return tr("全队总攻击伤害");
+    case TotalRemainingHp: return tr("全队机器人总剩余血量");
+    case DrawReason: return tr("平局");
+    case AbnormalTermination: return tr("异常终止");
+    case RefereeDecision: return tr("主裁判手动判定胜负");
+    case UnknownReason: return {};
+    }
+    return {};
 }
 
 void GameResultWidget::setGameData(int redScore, int blueScore, int round, const QString& gameTime)
@@ -904,7 +937,7 @@ void GameResultWidget::drawHeader(QPainter& painter)
         painter.setPen(textPen);
         painter.setFont(GameStyles::getScoreFont());
         painter.drawText(resultRect, Qt::AlignRight | Qt::AlignVCenter, resultText);
-    } else {
+    } else if (m_result != AwaitingResult) {
         resultText = "DRAW";
         resultColor = GameStyles::neutralColor();
         // 平局标识居中。
@@ -946,6 +979,21 @@ void GameResultWidget::drawHeader(QPainter& painter)
     painter.setFont(QFont("Microsoft YaHei", 14, QFont::Bold));
     painter.setPen(Qt::white);
     painter.drawText(timeValueRect, Qt::AlignTop | Qt::AlignHCenter, m_gameTime);
+
+    const QString reasonText = endReasonText();
+    if (!reasonText.isEmpty()) {
+        const QRect reasonRect(centerX - 300, topY + 95, 600, 30);
+        painter.setFont(QFont("Microsoft YaHei", 13));
+        painter.setPen(QColor(220, 220, 220));
+        painter.drawText(reasonRect, Qt::AlignCenter, reasonText);
+    }
+
+    if (m_result == AwaitingResult) {
+        const QRect pendingRect(centerX - 200, topY + 128, 400, 32);
+        painter.setFont(QFont("Microsoft YaHei", 16, QFont::Bold));
+        painter.setPen(Qt::white);
+        painter.drawText(pendingRect, Qt::AlignCenter, tr("等待裁判结算"));
+    }
 
     // 4. 队名、校名和队徽，按“队名—队徽—比分—队徽—队名”排列。
 

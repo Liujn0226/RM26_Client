@@ -1,10 +1,13 @@
 #include "core/GameData.h"
+#include "network/NetworkManager.h"
 #include "ui/MainWindow.h"
+#include "widgets/GameResultWidget.h"
 #include "widgets/HeroVideoWidget.h"
 
 #include <QApplication>
 #include <QImage>
 #include <QKeyEvent>
+#include <QPropertyAnimation>
 #include <QQuickItem>
 #include <QQuickWidget>
 #include <QSignalSpy>
@@ -39,6 +42,122 @@ private slots:
   void cleanupTestCase() {
     Q_CLEANUP_RESOURCE(resources);
     Q_CLEANUP_RESOURCE(qml);
+  }
+
+#ifdef RM_HAS_MQTT
+  void testMqttSettlementPanelUsesRefereeFields() {
+    RM::MainWindow window(nullptr, /*startBackgroundServices=*/false);
+    auto *gameData = window.findChild<GameData *>();
+    auto *network = window.findChild<RM::NetworkManager *>();
+    auto *panel = window.findChild<GameResultWidget *>();
+    QVERIFY(gameData);
+    QVERIFY(network);
+    QVERIFY(panel);
+    auto *animation = panel->findChild<QPropertyAnimation *>();
+    QVERIFY(animation);
+    const auto &state = gameData->getGameState();
+    QSignalSpy stateUpdates(gameData, &GameData::gameStateUpdated);
+    QSignalSpy animationChanges(animation, &QPropertyAnimation::stateChanged);
+
+    // 可连接专用的本地 Broker 跑同一套用例，默认直接验证收包槽。
+    const QString broker = qEnvironmentVariable("RM_TEST_SETTLEMENT_BROKER");
+    MqttManager *mqtt = nullptr;
+    QSignalSpy messagesReceived(network, &RM::NetworkManager::mqttMessageObserved);
+    if (!broker.isEmpty()) {
+      network->startMqtt(broker, QStringLiteral("rm26-settlement-test"));
+      QTRY_VERIFY_WITH_TIMEOUT(network->isMqttConnected(), 5000);
+      mqtt = network->findChild<MqttManager *>();
+      QVERIFY(mqtt);
+    }
+
+    const auto receive = [&](const robomaster::GameStatus &message) {
+      const auto payload = QByteArray::fromStdString(message.SerializeAsString());
+      if (mqtt) {
+        messagesReceived.clear();
+        return mqtt->publish(QStringLiteral("GameStatus"), payload) &&
+               (!messagesReceived.isEmpty() || messagesReceived.wait(3000));
+      }
+      return QMetaObject::invokeMethod(
+          network, "processMqttMessage", Qt::DirectConnection,
+          Q_ARG(QString, QStringLiteral("GameStatus")), Q_ARG(QByteArray, payload));
+    };
+
+    robomaster::GameStatus status;
+    status.set_current_round(1);
+    status.set_current_stage(robomaster::STAGE_BATTLE);
+    status.set_red_score(0);
+    status.set_blue_score(0);
+    QVERIFY(receive(status));
+    status.set_current_stage(robomaster::STAGE_SETTLEMENT);
+    status.set_red_score(1);
+    status.set_blue_score(1);
+    status.set_game_result(2);
+    QVERIFY(receive(status));
+    QVERIFY(!panel->isHidden());
+    QCOMPARE(panel->result(), GameResultWidget::BlueWin);
+    QVERIFY(panel->endReasonText().isEmpty());
+
+    status.Clear();
+    status.set_end_reason(1);
+    stateUpdates.clear();
+    animationChanges.clear();
+    const auto stageTimestamp = state.lastMqttStageUpdateTime;
+    QVERIFY(receive(status));
+    QCOMPARE(stateUpdates.count(), 1);
+    QCOMPARE(state.lastMqttStageUpdateTime, stageTimestamp);
+    QCOMPARE(panel->result(), GameResultWidget::BlueWin);
+    QCOMPARE(panel->endReasonText(), QStringLiteral("基地被摧毁"));
+    QCOMPARE(animationChanges.count(), 0);
+    QVERIFY(receive(status));
+    QCOMPARE(stateUpdates.count(), 1);
+
+    gameData->processGameResult(1);
+    QCOMPARE(panel->result(), GameResultWidget::BlueWin);
+    QCOMPARE(panel->endReasonText(), QStringLiteral("基地被摧毁"));
+    QCOMPARE(animationChanges.count(), 0);
+
+    status.Clear();
+    status.set_current_round(2);
+    status.set_current_stage(robomaster::STAGE_PREPARATION);
+    status.set_game_result(255);
+    status.set_end_reason(255);
+    QVERIFY(receive(status));
+    QVERIFY(panel->isHidden());
+    QCOMPARE(gameData->getCurrentStage(), GameStage::PREPARATION);
+    QVERIFY(!state.settlementResult.has_value());
+    QVERIFY(!state.settlementEndReason.has_value());
+    QVERIFY(panel->endReasonText().isEmpty());
+
+    status.Clear();
+    status.set_current_stage(robomaster::STAGE_SETTLEMENT);
+    QVERIFY(receive(status));
+    QVERIFY(!panel->isHidden());
+    QCOMPARE(panel->result(), GameResultWidget::AwaitingResult);
+    status.Clear();
+    status.set_game_result(0);
+    QVERIFY(receive(status));
+    QCOMPARE(panel->result(), GameResultWidget::Draw);
+  }
+#endif
+
+  void testLegacySettlementPanelUsesScoreDelta() {
+    RM::MainWindow window(nullptr, /*startBackgroundServices=*/false);
+    auto *gameData = window.findChild<GameData *>();
+    auto *panel = window.findChild<GameResultWidget *>();
+    QVERIFY(gameData);
+    QVERIFY(panel);
+
+    robomaster::GameInfo info;
+    info.set_current_round(1);
+    info.set_stage(robomaster::STAGE_BATTLE);
+    gameData->updateGameState(info);
+    info.set_stage(robomaster::STAGE_SETTLEMENT);
+    info.set_red_score(1);
+    gameData->updateGameState(info);
+
+    QVERIFY(!panel->isHidden());
+    QCOMPARE(panel->result(), GameResultWidget::RedWin);
+    QVERIFY(panel->endReasonText().isEmpty());
   }
 
   void testTacticalMapStartsLargeAndMIsScoped() {

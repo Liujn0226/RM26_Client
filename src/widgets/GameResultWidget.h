@@ -21,14 +21,20 @@ public:
         RedWin,
         BlueWin,
         Draw,
-        Terminated
+        Terminated,
+        AwaitingResult
     };
 
+    // 与 GameStatus.end_reason 的有效值对应。
     enum WinReason {
-        BaseDestroyed,
-        TimeUp,
-        Surrender,
-        RefereeTerminated
+        UnknownReason = 0,
+        BaseDestroyed = 1,
+        ControlProgress = 2,
+        TotalAttackDamage = 3,
+        TotalRemainingHp = 4,
+        DrawReason = 5,
+        AbnormalTermination = 6,
+        RefereeDecision = 7
     };
 
     // 单机器人统计
@@ -47,7 +53,10 @@ public:
 
     explicit GameResultWidget(QWidget *parent = nullptr);
 
-    void showResult(GameResult result, WinReason reason = TimeUp);
+    void showResult(GameResult result, WinReason reason = UnknownReason);
+    void updateResult(GameResult result, WinReason reason);
+    GameResult result() const { return m_result; }
+    QString endReasonText() const;
     void setResolutionViewport(const QSize &viewport);
     QSize resolutionViewport() const { return m_resolutionViewport; }
     static QSize designSize() { return QSize(1200, 800); }

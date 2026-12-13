@@ -2703,12 +2703,10 @@ const OutpostData &GameData::getOutpostByTeam(TeamColor team) const {
 }
 
 //比赛状态协议的统一落点（重置逻辑在此函数中）
-void GameData::applyOfficialGameStateSnapshot(GameStage stage,
-                                             quint16 remainingTime,
-                                             quint16 redScore,
-                                             quint16 blueScore,
-                                             quint8 currentRound,
-                                             bool isPaused) {
+void GameData::applyOfficialGameStateSnapshot(
+    GameStage stage, quint16 remainingTime, quint16 redScore, quint16 blueScore,
+    quint8 currentRound, bool isPaused,
+    std::optional<MqttSettlementUpdate> settlement) {
   const GameStage previousStage = m_gameState.gameProgress;
   const quint8 previousRound = m_gameState.currentRound;
   const bool enteredBattle =
@@ -2722,6 +2720,27 @@ void GameData::applyOfficialGameStateSnapshot(GameStage stage,
   const bool pauseChanged = (m_gameState.isPaused != isPaused);
   const bool roundChanged =
       (currentRound > 0 && m_gameState.currentRound != currentRound);
+  const bool previousMqttSettlement = m_gameState.mqttSettlement;
+  const auto previousResult = m_gameState.settlementResult;
+  const auto previousEndReason = m_gameState.settlementEndReason;
+  if (stageChanged || roundChanged) {
+    m_gameState.mqttSettlement = false;
+    m_gameState.settlementResult.reset();
+    m_gameState.settlementEndReason.reset();
+  }
+  if (settlement) {
+    m_gameState.mqttSettlement = true;
+    if (settlement->result) {
+      m_gameState.settlementResult = settlement->result;
+    }
+    if (settlement->endReason) {
+      m_gameState.settlementEndReason = settlement->endReason;
+    }
+  }
+  const bool settlementChanged =
+      previousMqttSettlement != m_gameState.mqttSettlement ||
+      previousResult != m_gameState.settlementResult ||
+      previousEndReason != m_gameState.settlementEndReason;
   bool currentRobotRoundStatsReset = false;//标记当前机器人本回合是否被重置
   const bool shouldResetDartHits =
       enteredBattle || advancedRound || stage == GameStage::SETTLEMENT;
@@ -2896,7 +2915,7 @@ void GameData::applyOfficialGameStateSnapshot(GameStage stage,
   if (timeChanged) {
     emit gameTimeUpdated(m_gameState.gameTime);
   }
-  if (stageChanged || scoreChanged || pauseChanged || roundChanged) {
+  if (stageChanged || scoreChanged || pauseChanged || roundChanged || settlementChanged) {
     emit gameStateUpdated();
   }
   if (currentRobotRoundStatsReset) {
@@ -3073,15 +3092,15 @@ void GameData::updateGameStatus(const robomaster::GameStatus &data) {
   if (data.has_total_rounds()) {
     m_gameState.totalRounds = data.total_rounds();
   }
-  if (stage != previousStage || round != m_gameState.currentRound) {
-    m_gameState.settlementResult.reset();
-    m_gameState.settlementEndReason.reset();
-  }
-  if (hasResult) {
-    m_gameState.settlementResult = data.game_result();
-  }
-  if (hasEndReason) {
-    m_gameState.settlementEndReason = data.end_reason();
+  std::optional<MqttSettlementUpdate> settlement;
+  if (inSettlement && (hasStage || hasResult || hasEndReason || m_gameState.mqttSettlement)) {
+    settlement.emplace();
+    if (hasResult) {
+      settlement->result = data.game_result();
+    }
+    if (hasEndReason) {
+      settlement->endReason = data.end_reason();
+    }
   }
 
   applyOfficialGameStateSnapshot(
@@ -3089,7 +3108,8 @@ void GameData::updateGameStatus(const robomaster::GameStatus &data) {
       hasCountdown ? *m_gameState.lastMqttCountdownSec : m_gameState.gameTime,
       hasRedScore ? static_cast<quint16>(data.red_score()) : m_gameState.redScore,
       hasBlueScore ? static_cast<quint16>(data.blue_score()) : m_gameState.blueScore,
-      round, hasPaused ? *m_gameState.lastMqttPaused : m_gameState.isPaused);
+      round, hasPaused ? *m_gameState.lastMqttPaused : m_gameState.isPaused,
+      settlement);
   notifyPeriodicRewards(previousStage, previousTime);
 }
 

@@ -353,6 +353,8 @@ private:
   int currentMiniMapTargetRobotId() const;
   bool canBroadcastMiniMapCommand() const;
 
+  void showGameResultPanel();
+  void updateGameResultPanel(bool openPanel);
   // 结算面板可见期间刷新统计数据
   void refreshGameResultWidgetStats();
 
