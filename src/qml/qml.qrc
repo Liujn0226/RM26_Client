@@ -12,6 +12,7 @@
         <file>TabStatsPanel.qml</file>
         <file>TopInfoBar.qml</file>
         <file>MiniMap.qml</file>
+        <file>FieldControlLabel.qml</file>
         <file>OutpostStatusBadge.qml</file>
         <file>RobotStatusItem.qml</file>
         <file>LeftBottomPanel.qml</file>

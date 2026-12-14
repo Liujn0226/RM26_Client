@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick 2.15
+import ".."
 
 // 战术雷达地图 — 三层：官方小地图底图 + 机器人位置/方向 + 战术叠加
 Rectangle {
@@ -643,6 +644,24 @@ Rectangle {
                         NumberAnimation { from: 0.35; to: 0.10; duration: 520; easing.type: Easing.InOutQuad }
                     }
                 }
+            }
+        }
+
+        Repeater {
+            model: [
+                { site: "redOutpost", x: 0.4, y: 0.75 },
+                { site: "blueOutpost", x: 0.608, y: 0.24 },
+                { site: "redBase", x: 0.06, y: 0.5 },
+                { site: "blueBase", x: 0.94, y: 0.5 }
+            ]
+            delegate: FieldControlLabel {
+                required property var modelData
+                objectName: modelData.site + "ControlLabel"
+                text: root.gameDataContext ? root.gameDataContext[modelData.site + "ControlText"] : ""
+                centerX: mapArea.width * root.mapNormX(modelData.x)
+                y: mapArea.height * root.mapNormY(modelData.y) + 6 * root.visualScale
+                font.pixelSize: Math.max(8, 10 * root.visualScale)
+                z: 2
             }
         }
 

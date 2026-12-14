@@ -125,40 +125,46 @@ QString assemblyResultText(int resultCode) {
   }
 }
 
-// RoboMaster 2027 通信协议 V1.0.0，§2.2.7 Event。
-QString positionOccupationEventText(int eventId, const QString &param) {
-  const int occupation = param.toInt();
-  QString position;
-  bool redOccupier;
-  bool complete;
-  switch (eventId) {
-  case 5:
-  case 6:
-    if (occupation < 1 || occupation > 4) {
-      return {};
-    }
-    position = eventId == 5 ? QStringLiteral("R 前哨阵地")
-                            : QStringLiteral("B 前哨阵地");
-    redOccupier = occupation <= 2;
-    complete = occupation % 2 == 0;
-    break;
-  case 7:
-  case 8:
-    if (occupation < 1 || occupation > 2) {
-      return {};
-    }
-    position = eventId == 7 ? QStringLiteral("R 基地阵地")
-                            : QStringLiteral("B 基地阵地");
-    complete = occupation == 1;
-    redOccupier = eventId == 7 ? complete : !complete;
-    break;
-  default:
+QString fieldControlText(const std::optional<FieldControl> &control) {
+  if (!control) {
     return {};
   }
-  return QStringLiteral("%1%2占领 %3")
-      .arg(redOccupier ? QStringLiteral("红方") : QStringLiteral("蓝方"),
-           complete ? QStringLiteral("完全") : QStringLiteral("临时"),
-           position);
+  return QStringLiteral("%1%2控制")
+      .arg(control->controller == TeamColor::RED ? QStringLiteral("红方")
+                                                  : QStringLiteral("蓝方"),
+           control->complete ? QStringLiteral("完全") : QStringLiteral("临时"));
+}
+
+// 2027 §2.2.7 的事件参数按红蓝解释，与接收方身份无关。
+std::optional<FieldControl> positionOccupationControl(int eventId, const QString &param) {
+  bool ok = false;
+  const int value = param.toInt(&ok);
+  if (!ok || value < 1) return std::nullopt;
+  if ((eventId == 5 || eventId == 6) && value <= 4) {
+    return FieldControl{value <= 2 ? TeamColor::RED : TeamColor::BLUE, value % 2 == 0};
+  }
+  if ((eventId == 7 || eventId == 8) && value <= 2) {
+    const bool red = (eventId == 7) == (value == 1);
+    return FieldControl{red ? TeamColor::RED : TeamColor::BLUE, value == 1};
+  }
+  return std::nullopt;
+}
+
+bool setFieldControl(std::optional<FieldControl> &current, FieldControl next) {
+  if (current && current->controller == next.controller && current->complete == next.complete)
+    return false;
+  current = next;
+  return true;
+}
+
+QString positionOccupationEventText(int eventId, const QString &param) {
+  const auto control = positionOccupationControl(eventId, param);
+  if (!control) return {};
+  return QStringLiteral("%1%2占领 %3 %4阵地")
+      .arg(control->controller == TeamColor::RED ? QStringLiteral("红方") : QStringLiteral("蓝方"),
+           control->complete ? QStringLiteral("完全") : QStringLiteral("临时"),
+           eventId == 5 || eventId == 7 ? QStringLiteral("R") : QStringLiteral("B"),
+           eventId <= 6 ? QStringLiteral("前哨") : QStringLiteral("基地"));
 }
 
 QString normalizedSystemMessageColor(const QString &color) {
@@ -2289,9 +2295,16 @@ void GameData::eventInfo(const robomaster::Event &data) {
   case 5:
   case 6:
   case 7:
-  case 8:
+  case 8: {
+      const auto control = positionOccupationControl(eventId, param);
+      if (!control) break;
+      auto &site = eventId == 5 ? m_redOutpostData.fieldControl
+                 : eventId == 6 ? m_blueOutpostData.fieldControl
+                 : eventId == 7 ? m_redBase.fieldControl : m_blueBase.fieldControl;
+      if (setFieldControl(site, *control)) emit fieldControlChanged();
       addSystemMessage(positionOccupationEventText(eventId, param));
       break;
+  }
   case 9: {
       const QString normalizedParam =
           QString(param).replace(QStringLiteral("，"), QStringLiteral(","));
@@ -2497,6 +2510,11 @@ QVariantList GameData::runeGroupDeltas() const {
   return list;
 }
 
+QString GameData::redBaseControlText() const { return fieldControlText(m_redBase.fieldControl); }
+QString GameData::blueBaseControlText() const { return fieldControlText(m_blueBase.fieldControl); }
+QString GameData::redOutpostControlText() const { return fieldControlText(m_redOutpostData.fieldControl); }
+QString GameData::blueOutpostControlText() const { return fieldControlText(m_blueOutpostData.fieldControl); }
+
 void GameData::updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data,
                                       bool fromLegacyEnvelope) {
   const bool isBluePerspective = m_currentRobotId >= 100;
@@ -2594,6 +2612,25 @@ void GameData::updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data,
     if (data.has_outpost_b_health()) {
       updateOutpostHP(TeamColor::BLUE, static_cast<quint16>(data.outpost_b_health()));
     }
+
+    // 基地字段按己方/对方排列，前哨字段固定为 R/B。缺省或非法值保留原状态。
+    bool changed = false;
+    auto applyBase = [&](BaseData &base, quint32 value, TeamColor owner, TeamColor other) {
+      if (value == 1 || value == 2)
+        changed |= setFieldControl(base.fieldControl, {value == 1 ? owner : other, value == 1});
+    };
+    auto applyOutpost = [&](OutpostData &outpost, quint32 value) {
+      if (value >= 1 && value <= 4)
+        changed |= setFieldControl(outpost.fieldControl,
+                                   {value <= 2 ? allyTeam : enemyTeam, value == 1 || value == 4});
+    };
+    if (data.has_base_shield())
+      applyBase(isBluePerspective ? m_blueBase : m_redBase, data.base_shield(), allyTeam, enemyTeam);
+    if (data.has_enemy_base_shield())
+      applyBase(isBluePerspective ? m_redBase : m_blueBase, data.enemy_base_shield(), enemyTeam, allyTeam);
+    if (data.has_outpost_r_status()) applyOutpost(m_redOutpostData, data.outpost_r_status());
+    if (data.has_outpost_b_status()) applyOutpost(m_blueOutpostData, data.outpost_b_status());
+    if (changed) emit fieldControlChanged();
 
     if (data.robot_bullets_size() == allyRoster.size()) {
       for (int i = 0; i < allyRoster.size(); ++i) {
@@ -2773,6 +2810,17 @@ void GameData::applyOfficialGameStateSnapshot(
   bool currentRobotRoundStatsReset = false;//标记当前机器人本回合是否被重置
   const bool shouldResetDartHits =
       enteredBattle || advancedRound || stage == GameStage::SETTLEMENT;
+
+  // 新局可能只发阶段，或将局号从多局重置为 1。
+  if ((roundChanged || (previousStage == GameStage::SETTLEMENT && stageChanged)) &&
+      (m_redBase.fieldControl || m_blueBase.fieldControl ||
+       m_redOutpostData.fieldControl || m_blueOutpostData.fieldControl)) {
+    m_redBase.fieldControl.reset();
+    m_blueBase.fieldControl.reset();
+    m_redOutpostData.fieldControl.reset();
+    m_blueOutpostData.fieldControl.reset();
+    emit fieldControlChanged();
+  }
 
   //进入新回合
   if (currentRound > 0 && m_gameState.currentRound < currentRound) {

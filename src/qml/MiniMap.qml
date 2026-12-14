@@ -449,6 +449,31 @@ Item {
         visible: false
     }
 
+    FieldControlLabel {
+        centerX: root.width * 0.4
+        y: root.height * 0.75 + 8 * root.scaleFactor
+        objectName: "redOutpostControlLabel"
+        text: root.gameDataContext ? root.gameDataContext.redOutpostControlText : ""
+    }
+    FieldControlLabel {
+        centerX: root.width * 0.608
+        y: root.height * 0.24 + 8 * root.scaleFactor
+        objectName: "blueOutpostControlLabel"
+        text: root.gameDataContext ? root.gameDataContext.blueOutpostControlText : ""
+    }
+    FieldControlLabel {
+        centerX: root.relativeRedX * root.width
+        y: root.height * 0.5 + 8 * root.scaleFactor
+        objectName: "redBaseControlLabel"
+        text: root.gameDataContext ? root.gameDataContext.redBaseControlText : ""
+    }
+    FieldControlLabel {
+        centerX: root.relativeBlueX * root.width
+        y: root.height * 0.5 + 8 * root.scaleFactor
+        objectName: "blueBaseControlLabel"
+        text: root.gameDataContext ? root.gameDataContext.blueBaseControlText : ""
+    }
+
     // 基地被攻击动画 (4层呼吸渐进效果)
     Repeater {
         model: [1, 2, 3, 4]

@@ -910,6 +910,54 @@ private slots:
              RM::Dart::kOcclusionFixedHit1);
   }
 
+  void testFieldControlSnapshotsAndRoundReset() {
+    for (int id : {1, 101}) {
+      GameData game;
+      game.setMyRobotId(id);
+      QSignalSpy changed(&game, &GameData::fieldControlChanged);
+      const auto ally = id == 1 ? QStringLiteral("红方") : QStringLiteral("蓝方");
+      const auto enemy = id == 1 ? QStringLiteral("蓝方") : QStringLiteral("红方");
+      const QStringList expected{ally + "完全控制", ally + "临时控制",
+                                 enemy + "临时控制", enemy + "完全控制"};
+      robomaster::GlobalUnitStatus snapshot;
+      for (int value = 1; value <= 4; ++value) {
+        snapshot.set_outpost_r_status(value);
+        snapshot.set_outpost_b_status(5 - value);
+        snapshot.set_base_shield(value <= 2 ? 1 : 2);
+        snapshot.set_enemy_base_shield(value <= 2 ? 1 : 2);
+        game.updateGlobalUnitStatus(snapshot);
+        QCOMPARE(game.redOutpostControlText(), expected.at(value - 1));
+        QCOMPARE(game.blueOutpostControlText(), expected.at(4 - value));
+        QCOMPARE(game.redBaseControlText(), value <= 2 ? QStringLiteral("红方完全控制")
+                                                       : QStringLiteral("蓝方临时控制"));
+        QCOMPARE(game.blueBaseControlText(), value <= 2 ? QStringLiteral("蓝方完全控制")
+                                                        : QStringLiteral("红方临时控制"));
+      }
+      game.updateGlobalUnitStatus(snapshot);
+      snapshot.Clear();
+      snapshot.set_outpost_b_status(5);
+      snapshot.set_base_shield(0);
+      game.updateGlobalUnitStatus(snapshot);
+      QCOMPARE(changed.count(), 4);
+      QCOMPARE(game.blueOutpostControlText(), expected.first());
+      QCOMPARE(game.redOutpostControlText(), expected.last());
+
+      robomaster::GameStatus status;
+      status.set_current_round(2);
+      game.updateGameStatus(status);
+      QCOMPARE(changed.count(), 5);
+      QVERIFY(game.redOutpostControlText().isEmpty() && game.blueOutpostControlText().isEmpty());
+      QVERIFY(game.redBaseControlText().isEmpty() && game.blueBaseControlText().isEmpty());
+      snapshot.set_outpost_b_status(1);
+      game.updateGlobalUnitStatus(snapshot);
+      game.updateGameStatus(status);
+      QCOMPARE(game.blueOutpostControlText(), expected.first());
+      status.set_current_round(1);
+      game.updateGameStatus(status);
+      QVERIFY(game.blueOutpostControlText().isEmpty());
+    }
+  }
+
   void testPositionOccupationEvents_data() {
     QTest::addColumn<int>("eventId");
     QTest::addColumn<QByteArray>("parameter");
@@ -960,6 +1008,13 @@ private slots:
 
     gameData.processProtocolData(message);
 
+    const QStringList sites{gameData.redOutpostControlText(), gameData.blueOutpostControlText(),
+                            gameData.redBaseControlText(), gameData.blueBaseControlText()};
+    for (int i = 0; i < sites.size(); ++i) {
+      const auto expected = i + 5 == eventId && !expectedMessage.isEmpty()
+                                ? expectedMessage.left(4) + QStringLiteral("控制") : QString();
+      QCOMPARE(sites.at(i), expected);
+    }
     if (expectedMessage.isEmpty()) {
       QCOMPARE(systemSpy.count(), 0);
       QCOMPARE(popupSpy.count(), 0);

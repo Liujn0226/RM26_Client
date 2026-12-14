@@ -78,6 +78,64 @@ private slots:
   }
 
 #ifdef RM_HAS_MQTT
+  void testFieldControlSnapshotsAndEventsInBothMaps() {
+    RM::MainWindow window(nullptr, /*startBackgroundServices=*/false);
+    auto *game = window.findChild<GameData *>();
+    auto *network = window.findChild<RM::NetworkManager *>();
+    auto *mini = findPanel(window, QStringLiteral("MiniMap.qml"));
+    auto *page = window.findChild<QQuickWidget *>(QStringLiteral("tacticalPageWidget"));
+    QVERIFY(game && network && mini && page && mini->rootObject() && page->rootObject());
+    auto *large = page->rootObject()->findChild<QQuickItem *>(QStringLiteral("tacticalLargeMap"));
+    QVERIFY(large);
+    game->setMyRobotId(101);
+    const auto check = [&](const QString &site, const QString &text) {
+      for (auto *map : {mini->rootObject(), large}) {
+        auto *label = findQuickItem(map, [&](QQuickItem *item) {
+          return item->objectName() == site + QStringLiteral("ControlLabel");
+        });
+        QVERIFY(label);
+        QCOMPARE(label->property("text").toString(), text);
+        QCOMPARE(label->isVisible(), !text.isEmpty());
+      }
+    };
+    robomaster::GlobalUnitStatus snapshot;
+    snapshot.set_outpost_r_status(2);
+    snapshot.set_outpost_b_status(4);
+    snapshot.set_base_shield(1);
+    snapshot.set_enemy_base_shield(2);
+    QVERIFY(deliver(network, QStringLiteral("GlobalUnitStatus"), snapshot));
+    check("redOutpost", "蓝方临时控制");
+    check("blueOutpost", "红方完全控制");
+    check("blueBase", "蓝方完全控制");
+    check("redBase", "蓝方临时控制");
+
+    robomaster::Event event;
+    event.set_event_id(5);
+    event.set_param("2");
+    QVERIFY(deliver(network, QStringLiteral("Event"), event));
+    check("redOutpost", "红方完全控制");
+    event.set_event_id(8);
+    QVERIFY(deliver(network, QStringLiteral("Event"), event));
+    check("blueBase", "红方临时控制");
+    event.set_param("9");
+    QVERIFY(deliver(network, QStringLiteral("Event"), event));
+    check("blueBase", "红方临时控制");
+    snapshot.Clear();
+    snapshot.set_outpost_r_status(1);
+    QVERIFY(deliver(network, QStringLiteral("GlobalUnitStatus"), snapshot));
+    check("redOutpost", "蓝方完全控制");
+    check("blueBase", "红方临时控制");
+
+    robomaster::GameStatus status;
+    status.set_current_stage(robomaster::STAGE_SETTLEMENT);
+    QVERIFY(deliver(network, QStringLiteral("GameStatus"), status));
+    check("blueBase", "红方临时控制");
+    status.set_current_stage(robomaster::STAGE_PREPARATION);
+    QVERIFY(deliver(network, QStringLiteral("GameStatus"), status));
+    for (const auto &site : {"redBase", "blueBase", "redOutpost", "blueOutpost"})
+      check(site, QString());
+  }
+
   void testRadarHighlightStatesInBothMaps() {
     RM::MainWindow window(nullptr, /*startBackgroundServices=*/false);
     auto *gameData = window.findChild<GameData *>();

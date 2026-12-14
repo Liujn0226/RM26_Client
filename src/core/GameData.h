@@ -346,11 +346,17 @@ struct RobotData {
     int8_t ballisticCompensation = 0;
 };
 
+struct FieldControl {
+  TeamColor controller;
+  bool complete;
+};
+
 /**
  * @struct BaseData
  * @brief 基地数据结构
  */
 struct BaseData {
+  std::optional<FieldControl> fieldControl;
   TeamColor team;           // 所属队伍颜色
   quint16 currentHP;        // 当前血量 (0-5000)
   quint16 maxHP;            // 最大血量
@@ -369,6 +375,7 @@ struct BaseData {
  * @brief 前哨站数据结构
  */
 struct OutpostData {
+  std::optional<FieldControl> fieldControl;
   TeamColor team;           // 所属队伍颜色
   quint16 currentHP;        // 当前血量 (0-1500)
   quint16 maxHP;            // 最大血量
@@ -580,6 +587,11 @@ Q_PROPERTY(QString gamePhase READ gamePhaseString NOTIFY gameStateUpdated)
 Q_PROPERTY(int redEconomy READ redEconomy NOTIFY economyUpdated)
 Q_PROPERTY(int blueEconomy READ blueEconomy NOTIFY economyUpdated)
 Q_PROPERTY(int currentTeamEconomy READ currentTeamEconomy NOTIFY currentTeamEconomyChanged)
+
+  Q_PROPERTY(QString redBaseControlText READ redBaseControlText NOTIFY fieldControlChanged)
+  Q_PROPERTY(QString blueBaseControlText READ blueBaseControlText NOTIFY fieldControlChanged)
+  Q_PROPERTY(QString redOutpostControlText READ redOutpostControlText NOTIFY fieldControlChanged)
+  Q_PROPERTY(QString blueOutpostControlText READ blueOutpostControlText NOTIFY fieldControlChanged)
 
 Q_PROPERTY(int redBaseHealth READ redBaseHealth NOTIFY baseHealthUpdatedProxy)
 Q_PROPERTY(int redBaseMaxHealth READ redBaseMaxHealth CONSTANT)
@@ -1093,6 +1105,11 @@ public:
   void updateRobotModuleStatus(const robomaster::RobotModuleStatus &data); // 新增：模块在线状态更新
 
   void updateOutpostHealth(TeamColor team, quint16 currentHP);
+  QString redBaseControlText() const;
+  QString blueBaseControlText() const;
+  QString redOutpostControlText() const;
+  QString blueOutpostControlText() const;
+
   void updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data,
                               bool fromLegacyEnvelope = false);
   void updateGlobalUnitStatusInternal(const robomaster::GlobalUnitStatusInternal &data);
@@ -1263,6 +1280,7 @@ signals:
   void outpostHealthUpdated(TeamColor team);
   void outpostStatusChanged(bool isRed, int status);
   void outpostRebuildCountChanged();
+  void fieldControlChanged();
   void customUIEnabledChanged();
   void gameStateUpdated();
   void redRuneStatusUpdated();
