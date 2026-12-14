@@ -15,6 +15,7 @@
 #include "../network/Protocol.h"
 #include "TimedEventRules.h"
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QDeadlineTimer>
 #include <QImage>
 #include <QList>
@@ -114,6 +115,24 @@ enum class SpeedLockState {
  * @details 存储单个机器人的完整状态信息。
  */
 #include "CustomDataTypes.h"
+
+// 使用单调计时判断超时，同时保留 UTC 接收时间用于查询。
+struct TelemetryTiming {
+  enum State { AwaitingData, Fresh, Stale };
+
+  QDateTime receivedAtUtc;
+  QElapsedTimer elapsed;
+
+  void record() {
+    receivedAtUtc = QDateTime::currentDateTimeUtc();
+    elapsed.start();
+  }
+  qint64 ageMs() const { return elapsed.isValid() ? elapsed.elapsed() : -1; }
+  State state(qint64 timeoutMs) const {
+    const auto age = ageMs();
+    return age < 0 ? AwaitingData : (age >= timeoutMs ? Stale : Fresh);
+  }
+};
 
 struct RobotData {
   /**
@@ -283,6 +302,9 @@ struct RobotData {
   float angle;                // 机器人朝向角度 (度)
   quint8 isHighLight;         // 雷达特殊标识（保留协议原值，如 0/1/2）
   QDateTime lastUpdateTime;   // 最后更新时间
+  TelemetryTiming coordinateFreshness;
+  bool coordinatesFromRadar = false;
+  bool tabHealthFromMqtt = false;
   bool hasTabGlobalSnapshot;  // Tab 面板是否收到过 GlobalUnitStatus 对应槽位快照
   quint16 tabGlobalCurrentHP; // Tab 面板使用的 GlobalUnitStatus 槽位血量
   bool tabStaticConnected;    // Tab 面板使用的 RobotStaticStatus 连接态
@@ -544,6 +566,10 @@ class GameData : public QObject {
 // === QML 属性绑定 ===
 
 // === qml面板数据连接 ===
+Q_PROPERTY(int gameStatusFreshness READ gameStatusFreshness NOTIFY dataFreshnessChanged)
+Q_PROPERTY(int robotPositionFreshness READ robotPositionFreshness NOTIFY dataFreshnessChanged)
+Q_PROPERTY(int robotHealthFreshness READ robotHealthFreshness NOTIFY dataFreshnessChanged)
+Q_PROPERTY(int radarFreshness READ radarFreshness NOTIFY dataFreshnessChanged)
 Q_PROPERTY(int redScore READ redScore NOTIFY gameStateUpdated)
 Q_PROPERTY(int blueScore READ blueScore NOTIFY gameStateUpdated)
 Q_PROPERTY(int currentRound READ currentRound NOTIFY gameStateUpdated)
@@ -704,6 +730,21 @@ Q_PROPERTY(QVariantMap robotRespawnStatus READ robotRespawnStatus NOTIFY robotRe
 public:
   explicit GameData(QObject *parent = nullptr);
   ~GameData();
+
+  // 客户端显示超时，允许消息短时抖动。各 topic 独立计时。
+  static constexpr int kGameStatusTimeoutMs = 1500;
+  static constexpr int kRobotPositionTimeoutMs = 1500;
+  static constexpr int kRobotHealthTimeoutMs = 3000;
+  static constexpr int kRadarTimeoutMs = 1500;
+
+  int gameStatusFreshness() const { return m_gameStatusFreshnessState; }
+  int robotPositionFreshness() const { return m_robotPositionFreshnessState; }
+  int robotHealthFreshness() const { return m_robotHealthFreshnessState; }
+  int radarFreshness() const { return m_radarFreshnessState; }
+  const TelemetryTiming &robotPositionTiming() const { return m_robotPositionTiming; }
+  const TelemetryTiming &robotHealthTiming() const { return m_robotHealthTiming; }
+  const TelemetryTiming &radarTiming() const { return m_radarTiming; }
+
 
   // 机器人数据访问器
   const QList<RobotData> &getAllRobots() const { return m_robots; }
@@ -1207,6 +1248,8 @@ public slots:
   QString heroFrameDataUrl() const;
 
 signals:
+  void dataFreshnessChanged();
+
   // 兑换更新信号
   void exchangeCountsUpdated();
 
@@ -1350,6 +1393,17 @@ private:
   // 内部数据成员
   mutable QMutex m_mutex;
   QList<RobotData> m_robots;
+
+  TelemetryTiming m_gameStatusTiming;
+  TelemetryTiming m_robotPositionTiming;
+  TelemetryTiming m_robotHealthTiming;
+  TelemetryTiming m_radarTiming;
+  TelemetryTiming::State m_gameStatusFreshnessState = TelemetryTiming::AwaitingData;
+  TelemetryTiming::State m_robotPositionFreshnessState = TelemetryTiming::AwaitingData;
+  TelemetryTiming::State m_robotHealthFreshnessState = TelemetryTiming::AwaitingData;
+  TelemetryTiming::State m_radarFreshnessState = TelemetryTiming::AwaitingData;
+  void refreshDataFreshness();
+
 
   // 私有辅助更新方法
   // 信号节流：dataChanged 最大发射频率控制在 20Hz（每 50ms）

@@ -392,7 +392,7 @@ Rectangle {
                 model: [
                     { name: "DATA", value: (root.linkHealth.mqttLatencyMs || "--") + "ms", ok: true },
                     { name: "CAM", value: root.linkHealth.videoStatus === "ok" ? "LIVE" : "WAIT", ok: root.linkHealth.videoStatus === "ok" },
-                    { name: "MAP", value: (root.linkHealth.radarAgeMs || "--") + "ms", ok: root.linkHealth.radarStatus === "ok" }
+                    { name: "MAP", value: (root.linkHealth.radarAgeMs >= 0 ? root.linkHealth.radarAgeMs + "ms" : "--"), ok: root.linkHealth.radarStatus === "ok" }
                 ]
 
                 Row {

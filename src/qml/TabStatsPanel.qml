@@ -39,6 +39,9 @@ Rectangle {
     property int redRobotTotalHP: root.gameDataContext ? root.gameDataContext.redRobotTotalHP : 526
     property int blueRobotTotalHP: root.gameDataContext ? root.gameDataContext.blueRobotTotalHP : 1450
 
+    readonly property bool healthStale: root.gameDataContext
+        ? root.gameDataContext.robotHealthFreshness === 2 : false
+
     // 主布局
     ColumnLayout {
         anchors.fill: parent
@@ -82,7 +85,7 @@ Rectangle {
                     }
                     Text {
                         text: root.redRobotTotalHP
-                        color: "#E74C3C"
+                        color: root.healthStale ? "#AAAAAA" : "#E74C3C"
                         font.pixelSize: root.height*0.1*0.3
                     }
                 }
@@ -161,7 +164,7 @@ Rectangle {
                     }
                     Text {
                         text: root.blueRobotTotalHP
-                        color: "#3498DB"
+                        color: root.healthStale ? "#AAAAAA" : "#3498DB"
                         font.pixelSize: root.height*0.1*0.3
                     }
                     Item {
@@ -183,6 +186,14 @@ Rectangle {
             }
         }
 
+        Text {
+            Layout.alignment: Qt.AlignHCenter
+            visible: root.healthStale
+            text: "血量过期"
+            color: "#AAAAAA"
+            font.pixelSize: Math.max(12, root.height * 0.025)
+        }
+
         // ===============================================================
         // 双列机器人统计表格
         // ===============================================================
@@ -198,6 +209,7 @@ Rectangle {
                 teamColor: "#E74C3C"
                 teamName: "红方"
                 robotData: root.redTeamData
+                healthStale: root.healthStale
             }
 
             // 分隔线
@@ -215,6 +227,7 @@ Rectangle {
                 teamColor: "#3498DB"
                 teamName: "蓝方"
                 robotData: root.blueTeamData
+                healthStale: root.healthStale
             }
         }
 

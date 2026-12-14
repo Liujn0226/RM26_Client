@@ -24,6 +24,7 @@ Rectangle {
     property int robotNumber: 1
     property string robotName: "英雄"
     property string robotIcon: ""
+    property bool healthStale: false
     property int currentHP: 200
     property int maxHP: 600
     property int chassisPower: 120
@@ -39,6 +40,8 @@ Rectangle {
 
     // 根据血量选择颜色
     property color hpColor: {
+        if (healthStale)
+            return "#888888";
         if (hpPercent >= 0.5)
             return teamColor;
         if (hpPercent > 0.25)
@@ -188,7 +191,7 @@ Rectangle {
                     Text {
                         Layout.alignment: Qt.AlignHCenter
                         text: root.currentHP + " / " + root.maxHP
-                        color: "#FFFFFF"
+                        color: root.healthStale ? "#AAAAAA" : "#FFFFFF"
                         font.bold:true
                         font.pixelSize: root.height*0.15
                     }

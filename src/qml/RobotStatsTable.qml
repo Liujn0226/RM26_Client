@@ -22,6 +22,7 @@ Rectangle {
     property color teamColor: "#E74C3C"
     property string teamName: "红方"
     property var robotData: []
+    property bool healthStale: false
 
     ColumnLayout {
         anchors.fill: parent
@@ -126,6 +127,7 @@ Rectangle {
                 robotNumber: (robotRow.modelData.number > 100) ? (robotRow.modelData.number % 100) : (robotRow.modelData.number || robotRow.index + 1)
                 robotName: robotRow.modelData.name || "机器人"
                 robotIcon: robotRow.modelData.icon || ""
+                healthStale: root.healthStale
                 currentHP: robotRow.modelData.currentHP !== undefined ? Number(robotRow.modelData.currentHP) : 0
                 maxHP: robotRow.modelData.maxHP !== undefined ? Number(robotRow.modelData.maxHP) : 600
                 chassisPower: robotRow.modelData.chassisPower !== undefined ? Number(robotRow.modelData.chassisPower) : 0

@@ -39,6 +39,11 @@ Item {
     property int currentRound: gameDataContext ? gameDataContext.currentRound : 1
     property int gameTime: gameDataContext ? gameDataContext.remainingTime : 420
     property string gamePhase: gameDataContext ? gameDataContext.gamePhase : "未开始"
+    readonly property int gameStatusFreshness: gameDataContext
+        ? (gameDataContext.gameStatusFreshness ?? 1) : 1
+    readonly property bool gameStatusStale: gameStatusFreshness === 2
+    readonly property string gameStatusHint: gameStatusStale ? " · 比赛状态过期"
+        : (gameStatusFreshness === 0 ? " · 等待比赛状态" : "")
     property bool gamePaused: gameDataContext ? gameDataContext.is_paused : false
     property int redEconomy: gameDataContext ? gameDataContext.redEconomy : 550
     property int blueEconomy: gameDataContext ? gameDataContext.blueEconomy : 550
@@ -110,8 +115,8 @@ Item {
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.top: parent.top
                 anchors.topMargin: 13
-                text: (root.gamePaused ? "比赛暂停" : root.gamePhase) + " · Round - " + root.currentRound
-                color: root.gamePaused ? "#FFD54F" : "#66CCFF"
+                text: (root.gamePaused ? "比赛暂停" : root.gamePhase) + " · Round - " + root.currentRound + root.gameStatusHint
+                color: root.gameStatusStale ? "#AAAAAA" : (root.gamePaused ? "#FFD54F" : "#66CCFF")
                 font.pixelSize: 11
                 font.bold: true
                 font.family: "Arial"
@@ -123,7 +128,7 @@ Item {
                 anchors.centerIn: parent
                 anchors.verticalCenterOffset: 11
                 text: root.formattedTime
-                color: root.gamePaused ? "#FFD54F" : "#FF3333"
+                color: root.gameStatusStale ? "#AAAAAA" : (root.gamePaused ? "#FFD54F" : "#FF3333")
                 font.family: "Arial"
                 font.pixelSize: 26
                 font.bold: true
@@ -137,7 +142,7 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.verticalCenterOffset: 0
                 text: root.redScore.toString()
-                color: "#FFFFFF"
+                color: root.gameStatusStale ? "#AAAAAA" : "#FFFFFF"
                 font.pixelSize: 20
                 font.bold: true
                 font.family: "Arial"
@@ -151,7 +156,7 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.verticalCenterOffset: 0
                 text: root.blueScore.toString()
-                color: "#FFFFFF"
+                color: root.gameStatusStale ? "#AAAAAA" : "#FFFFFF"
                 font.pixelSize: 20
                 font.bold: true
                 font.family: "Arial"

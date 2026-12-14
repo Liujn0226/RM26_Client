@@ -209,6 +209,7 @@ public:
 /// 不使用 Q_GADGET: 含 QVariantList/QVector 复杂成员, 由 TacticalAnalyzer 手动转为 QVariantMap
 struct RadarData {
     int radarAgeMs = 0;
+    bool radarStale = false;
     QVariantList allyRobots;
     QVariantList enemyRobots;
     QString focusTargetId;

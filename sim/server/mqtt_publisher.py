@@ -1003,8 +1003,8 @@ class MQTTPublisher:
             return 0
 
     def _radar_robot_order(self):
-        red_order = [1, 2, 3, 4, 6, 7]
-        blue_order = [101, 102, 103, 104, 106, 107]
+        red_order = [1, 3, 4, 7]
+        blue_order = [101, 103, 104, 107]
         return red_order + blue_order if (self.current_robot_id or 1) >= 100 else blue_order + red_order
 
     def _current_team_name(self) -> str:
@@ -1682,7 +1682,7 @@ class MQTTPublisher:
         periodic=False,
     ):
         """
-        发布 V2.0.0 RadarInfoToClient 批量位置信息到 MQTT。
+        发布 2027 RadarInfoToClient 批量位置信息到 MQTT。
 
         periodic=True 用于赛事引擎的 10 Hz 连续帧：协议仍正常发布，但关闭逐帧
         payload 日志，避免终端 I/O 反过来拖慢模拟器。手动拖拽保持原有日志。

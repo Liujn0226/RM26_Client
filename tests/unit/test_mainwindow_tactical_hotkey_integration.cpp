@@ -12,11 +12,30 @@
 #include <QQuickWidget>
 #include <QSignalSpy>
 #include <QWidget>
+#include <QTimer>
 #include <QtTest>
 
 #include "robomaster.pb.h"
 
 namespace {
+
+#ifdef RM_HAS_MQTT
+bool deliver(RM::NetworkManager *network, const QString &topic,
+             const google::protobuf::MessageLite &message) {
+  return QMetaObject::invokeMethod(
+      network, "processMqttMessage", Qt::DirectConnection, Q_ARG(QString, topic),
+      Q_ARG(QByteArray, QByteArray::fromStdString(message.SerializeAsString())));
+}
+
+QQuickWidget *findPanel(RM::MainWindow &window, const QString &file) {
+  for (auto *widget : window.findChildren<QQuickWidget *>()) {
+    if (widget->source().fileName() == file) {
+      return widget;
+    }
+  }
+  return nullptr;
+}
+#endif
 
 int childStackIndex(QWidget *parent, QObject *child) {
   if (!parent || !child) {
@@ -45,6 +64,132 @@ private slots:
   }
 
 #ifdef RM_HAS_MQTT
+  void testMqttFreshnessIsIndependentInHud() {
+    RM::MainWindow window(nullptr, /*startBackgroundServices=*/false);
+    auto *gameData = window.findChild<GameData *>();
+    auto *network = window.findChild<RM::NetworkManager *>();
+    auto *top = findPanel(window, QStringLiteral("TopInfoBar.qml"));
+    auto *map = findPanel(window, QStringLiteral("MiniMap.qml"));
+    auto *tab = findPanel(window, QStringLiteral("TabStatsPanel.qml"));
+    QVERIFY(gameData && network && top && map && tab);
+    QVERIFY(top->rootObject() && map->rootObject() && tab->rootObject());
+    gameData->setMyRobotId(101);
+
+    robomaster::GameStatus game;
+    game.set_current_stage(robomaster::STAGE_BATTLE);
+    game.set_stage_countdown_sec(300);
+    robomaster::RobotPosition position;
+    position.set_robot_id(102);
+    position.set_x(20);
+    position.set_y(3);
+    robomaster::GlobalUnitStatus health;
+    robomaster::RadarInfoToClient radar;
+    for (int i = 0; i < 8; ++i) {
+      health.add_robot_health(101 + i);
+      auto *entry = radar.add_robot_info();
+      entry->set_target_pos_x(400 + 100 * i);
+      entry->set_target_pos_y(350 + 100 * i);
+    }
+
+    const QString gameTopic = QStringLiteral("GameStatus");
+    const QString positionTopic = QStringLiteral("RobotPosition");
+    const QString healthTopic = QStringLiteral("GlobalUnitStatus");
+    const QString radarTopic = QStringLiteral("RadarInfoToClient");
+    QCOMPARE(top->rootObject()->property("gameStatusFreshness").toInt(),
+             TelemetryTiming::AwaitingData);
+    QVERIFY(deliver(network, gameTopic, game));
+    QVERIFY(deliver(network, positionTopic, position));
+    QVERIFY(deliver(network, healthTopic, health));
+    QVERIFY(deliver(network, radarTopic, radar));
+
+    QTRY_COMPARE(tab->rootObject()->property("blueRobotTotalHP").toInt(), 410);
+
+    const auto checkHud = [&](const QString &stoppedTopic) {
+      QCOMPARE(top->rootObject()->property("gameStatusStale").toBool(), stoppedTopic == gameTopic);
+      QCOMPARE(map->rootObject()->property("robotPositionFreshness").toInt(),
+               stoppedTopic == positionTopic ? TelemetryTiming::Stale : TelemetryTiming::Fresh);
+      QCOMPARE(map->rootObject()->property("radarFreshness").toInt(),
+               stoppedTopic == radarTopic ? TelemetryTiming::Stale : TelemetryTiming::Fresh);
+      QCOMPARE(tab->rootObject()->property("healthStale").toBool(), stoppedTopic == healthTopic);
+      QCOMPARE(tab->rootObject()->property("blueRobotTotalHP").toInt(), 410);
+      QCOMPARE(tab->rootObject()->property("redRobotTotalHP").toInt(), 426);
+    };
+    checkHud(QString());
+
+    QTimer keepAlive;
+    QString stopped;
+    int badHpLength = 7;
+    connect(&keepAlive, &QTimer::timeout, &window, [&] {
+      if (stopped == gameTopic) {
+        robomaster::GameStatus pauseOnly;
+        pauseOnly.set_is_paused(false);
+        deliver(network, gameTopic, pauseOnly);
+      } else {
+        deliver(network, gameTopic, game);
+      }
+      if (stopped == positionTopic) {
+        robomaster::RobotPosition missingY = position;
+        missingY.clear_y();
+        deliver(network, positionTopic, missingY);
+      } else {
+        deliver(network, positionTopic, position);
+      }
+      if (stopped == healthTopic) {
+        robomaster::GlobalUnitStatus invalid;
+        for (int n = 0; n < badHpLength; ++n) {
+          invalid.add_robot_health(900);
+        }
+        badHpLength = badHpLength == 7 ? 9 : 7;
+        deliver(network, healthTopic, invalid);
+      } else {
+        deliver(network, healthTopic, health);
+      }
+      if (stopped == radarTopic) {
+        robomaster::RadarInfoToClient emptyEntries;
+        for (int i = 0; i < 8; ++i) {
+          emptyEntries.add_robot_info();
+        }
+        deliver(network, radarTopic, emptyEntries);
+      } else {
+        deliver(network, radarTopic, radar);
+      }
+    });
+    keepAlive.start(200);
+
+    stopped = gameTopic;
+    const auto stageTime = gameData->getGameState().lastMqttStageUpdateTime;
+    QTRY_COMPARE_WITH_TIMEOUT(gameData->gameStatusFreshness(), TelemetryTiming::Stale, 2400);
+    QCOMPARE(gameData->getGameState().lastMqttStageUpdateTime, stageTime);
+    checkHud(stopped);
+    QVERIFY(deliver(network, gameTopic, game));
+    checkHud(QString());
+
+    stopped = positionTopic;
+    const auto positionTime = gameData->robotPositionTiming().receivedAtUtc;
+    QTRY_COMPARE_WITH_TIMEOUT(gameData->robotPositionFreshness(), TelemetryTiming::Stale, 2400);
+    QCOMPARE(gameData->robotPositionTiming().receivedAtUtc, positionTime);
+    checkHud(stopped);
+    QVERIFY(deliver(network, positionTopic, position));
+    checkHud(QString());
+
+    stopped = healthTopic;
+    const auto hpTime = gameData->robotHealthTiming().receivedAtUtc;
+    QTRY_COMPARE_WITH_TIMEOUT(gameData->robotHealthFreshness(), TelemetryTiming::Stale, 3900);
+    QCOMPARE(gameData->robotHealthTiming().receivedAtUtc, hpTime);
+    QCOMPARE(gameData->getRobotById(101)->tabGlobalCurrentHP, 101);
+    checkHud(stopped);
+    QVERIFY(deliver(network, healthTopic, health));
+    checkHud(QString());
+
+    stopped = radarTopic;
+    const auto radarTime = gameData->radarTiming().receivedAtUtc;
+    QTRY_COMPARE_WITH_TIMEOUT(gameData->radarFreshness(), TelemetryTiming::Stale, 2400);
+    QCOMPARE(gameData->radarTiming().receivedAtUtc, radarTime);
+    checkHud(stopped);
+    QVERIFY(deliver(network, radarTopic, radar));
+    checkHud(QString());
+  }
+
   void testMqttSettlementPanelUsesRefereeFields() {
     RM::MainWindow window(nullptr, /*startBackgroundServices=*/false);
     auto *gameData = window.findChild<GameData *>();

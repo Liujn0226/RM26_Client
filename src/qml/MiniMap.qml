@@ -20,6 +20,11 @@ Item {
     readonly property var gameDataContext: typeof gameData !== "undefined" ? gameData : null
     // qmllint enable unqualified
 
+    readonly property int robotPositionFreshness: gameDataContext
+        ? (gameDataContext.robotPositionFreshness ?? 0) : 0
+    readonly property int radarFreshness: gameDataContext
+        ? (gameDataContext.radarFreshness ?? 0) : 0
+
     // --- 逻辑状态 ---
     readonly property int runeStatusValue: gameDataContext ? Number(gameDataContext.runeStatus) : 1
     readonly property int runeTypeValue: gameDataContext ? Number(gameDataContext.runeType) : 0
@@ -702,6 +707,30 @@ Item {
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.margins: root.height * 0.05
+    }
+
+    Row {
+        anchors.top: parent.top
+        anchors.right: parent.right
+        anchors.margins: root.height * 0.05
+        spacing: root.height * 0.04
+        z: 4
+
+        Repeater {
+            model: [
+                { label: "位置", freshness: root.robotPositionFreshness },
+                { label: "雷达", freshness: root.radarFreshness }
+            ]
+            delegate: Text {
+                required property var modelData
+                text: modelData.label + ["待接收", "正常", "过期"][modelData.freshness]
+                color: modelData.freshness === 1 ? "#B4F2C5" : "#C0C0C0"
+                style: Text.Outline
+                styleColor: "#20242A"
+                font.pixelSize: Math.max(10, root.height * 0.06)
+                font.bold: true
+            }
+        }
     }
 
     // 6. 交互层

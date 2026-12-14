@@ -887,7 +887,9 @@ void TacticalAnalyzer::updateTopTargets() {
         info["hasVulnerability"] = robot.buffs.defenseOrVulnerability.level < 0;
 
         if (m_freshness) {
-            const qint64 lastUpdateMs = robotLastUpdateMs(robot);
+            const auto &timing = robot.coordinateFreshness;
+            const qint64 lastUpdateMs = timing.receivedAtUtc.isValid()
+                ? timing.receivedAtUtc.toMSecsSinceEpoch() : 0;
             if (lastUpdateMs > 0) {
                 m_freshness->touch(QStringLiteral("enemy_pos_%1").arg(robot.robotId),
                                    lastUpdateMs);
@@ -935,7 +937,6 @@ void TacticalAnalyzer::updateRadarData() {
     bool isRed = (myId < 100);
 
     QVariantList ally, enemy;
-    qint64 newestRadarUpdateMs = 0;
     for (const auto &robot : allRobots) {
         // 只接入有位置数据的机器人
         if (!robotHasUsablePosition(robot)) continue;
@@ -954,18 +955,16 @@ void TacticalAnalyzer::updateRadarData() {
         mr.y = qBound(0.0, normalized.y(), 1.0);
         mr.angle = m_mapper ? m_mapper->yawToCanvasAngle(robot.angle) : robot.angle;
 
-        const qint64 updateMs = robotLastUpdateMs(robot);
-        newestRadarUpdateMs = qMax(newestRadarUpdateMs, updateMs);
-
+        const auto ageMs = robot.coordinateFreshness.ageMs();
+        const auto timeout = robot.coordinatesFromRadar ? GameData::kRadarTimeoutMs
+                                                        : GameData::kRobotPositionTimeoutMs;
         QVariantMap map = toVariantMap(mr);
-        map["ageMs"] = updateMs > 0
-                           ? QDateTime::currentMSecsSinceEpoch() - updateMs
-                           : 999999;
+        map["ageMs"] = ageMs >= 0 ? ageMs : 999999;
         map["number"] = robot.robotId % 100;
         map["team"] = isAlly ? QStringLiteral("ally") : QStringLiteral("enemy");
         map["visible"] = true;
         map["predicted"] = false;
-        map["stale"] = map.value("ageMs").toInt() > m_config.freshnessStaleMs;
+        map["stale"] = ageMs < 0 || ageMs >= timeout;
         map["hpPct"] = pct(robot.currentHP, robot.maxHP);
         map["focus"] = false;
         if (isAlly) ally.append(map);
@@ -981,9 +980,9 @@ void TacticalAnalyzer::updateRadarData() {
             .value("id", "").toString();
     }
 
-    rd.radarAgeMs = newestRadarUpdateMs > 0
-        ? static_cast<int>(QDateTime::currentMSecsSinceEpoch() - newestRadarUpdateMs)
-        : 999999;
+    const auto radarAge = m_gameData->radarTiming().ageMs();
+    rd.radarAgeMs = radarAge < 0 ? -1 : static_cast<int>(qMin<qint64>(radarAge, 999999));
+    rd.radarStale = radarAge >= GameData::kRadarTimeoutMs;
 
     if (!rd.focusTargetId.isEmpty()) {
         auto markFocus = [&](QVariantList &robots) {
@@ -1075,7 +1074,9 @@ void TacticalAnalyzer::updateRobotLists() {
             item["capPct"] = capPct;
             item["online"] = online;
             item["alive"] = alive;
-            item["stale"] = ageMs > m_config.freshnessStaleMs;
+            item["stale"] = robot && robot->tabHealthFromMqtt
+                ? m_gameData->robotHealthFreshness() == TelemetryTiming::Stale
+                : ageMs > m_config.freshnessStaleMs;
             item["reviveFlash"] = reviveFlash;
             item["level"] = onlineByStatic && robot ? static_cast<int>(robot->level) : 0;
             list.append(item);
@@ -1144,11 +1145,8 @@ void TacticalAnalyzer::updateCameraPreviewData() {
 
 void TacticalAnalyzer::updateLinkHealth() {
     const int radarAge = m_snapshot.radar.radarAgeMs;
-    const QString radarStatus = radarAge <= m_config.freshnessDegradedMs
-                                    ? QStringLiteral("ok")
-                                    : (radarAge <= m_config.freshnessStaleMs
-                                           ? QStringLiteral("stale")
-                                           : QStringLiteral("lost"));
+    const QString radarStatus = radarAge < 0 ? QStringLiteral("unknown")
+        : (m_snapshot.radar.radarStale ? QStringLiteral("stale") : QStringLiteral("ok"));
     const bool hasHeroVideo = m_snapshot.cameraPreviewData.value("connected").toBool();
     m_snapshot.linkHealth = QVariantMap{
         {"mqttStatus", QStringLiteral("ok")},
@@ -1443,6 +1441,7 @@ QVariantMap TacticalAnalyzer::toVariantMap(const MapRobot &d) {
 
 QVariantMap TacticalAnalyzer::toVariantMap(const RadarData &d) {
     return {{"radarAgeMs", d.radarAgeMs},
+            {"radarStale", d.radarStale},
             {"allyRobots", d.allyRobots},
             {"enemyRobots", d.enemyRobots},
             {"focusTargetId", d.focusTargetId},

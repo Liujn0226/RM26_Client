@@ -299,7 +299,7 @@ QVariantMap toBuffTimedVariant(quint8 buffType, int level, int maxTime, int left
 }
 
 //机器人基础id
-constexpr quint8 kRadarRobotBaseIds[] = {1, 2, 3, 4, 6, 7};
+constexpr quint8 kRadarRobotBaseIds[] = {1, 3, 4, 7};
 
 //根据红蓝方和机器人基础id获取机器人id
 quint8 teamRobotId(quint8 baseId, TeamColor team) {
@@ -1282,7 +1282,8 @@ QVariantList GameData::getMiniMapMarkers() const {
   // 此处只统一坐标比例，地图原点和阵营朝向由展示层转换。
   for (const auto &robot : m_robots) {
     // 忽略未更新或从未出现过的机器人
-    if (robot.posX == 0 && robot.posY == 0 && robot.angle == 0) continue;
+    if (!robot.coordinateFreshness.elapsed.isValid() && robot.posX == 0 &&
+        robot.posY == 0 && robot.angle == 0) continue;
 
     QVariantMap m;
     // 1->1, 101->8 的逻辑保持一致
@@ -2535,7 +2536,7 @@ void GameData::updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data,
   QList<int> enemyRoster = useExtendedRoster
                               ? extendedEnemyRoster
                               : (useMidRoster ? midEnemyRoster : compactEnemyRoster);
-  if (!fromLegacyEnvelope && data.robot_health_size() == 8) {
+  if (!fromLegacyEnvelope) {
     const QList<int> redRoster{1, 3, 4, 7};
     const QList<int> blueRoster{101, 103, 104, 107};
     allyRoster = isBluePerspective ? blueRoster : redRoster;
@@ -2547,9 +2548,16 @@ void GameData::updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data,
       (fromLegacyEnvelope && (data.outpost_b_health() > 0 || data.outpost_b_status() > 0)) ||
       data.total_damage_enemy() > 0;
 
-  for (auto &robot : m_robots) {
-    robot.hasTabGlobalSnapshot = false;
-    robot.tabGlobalCurrentHP = 0;
+  const bool applyHealth = fromLegacyEnvelope ||
+      (data.robot_health_size() == allyRoster.size() + enemyRoster.size() &&
+       std::all_of(data.robot_health().begin(), data.robot_health().end(),
+                   [](quint32 hp) { return hp <= 65535; }));
+  if (applyHealth) {
+    for (auto &robot : m_robots) {
+      robot.hasTabGlobalSnapshot = false;
+      robot.tabHealthFromMqtt = false;
+      robot.tabGlobalCurrentHP = 0;
+    }
   }
 
   updateBaseHP(allyTeam, static_cast<quint16>(data.base_health()));
@@ -2580,7 +2588,7 @@ void GameData::updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data,
     }
   }
 
-  auto applyRobotSnapshot = [this, &data](int topicIndex, int robotId) -> int {
+  auto applyRobotSnapshot = [this, &data, fromLegacyEnvelope](int topicIndex, int robotId) -> int {
     if (topicIndex >= data.robot_health_size()) {
       return 0;
     }
@@ -2602,6 +2610,7 @@ void GameData::updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data,
     }
     robot->lastUpdateTime = QDateTime::currentDateTime();
     robot->hasTabGlobalSnapshot = true;
+    robot->tabHealthFromMqtt = !fromLegacyEnvelope;
 
     if (topicIndex < data.robot_bullets_size()) {
       const int bullets = std::max(0, data.robot_bullets(topicIndex));
@@ -2628,32 +2637,33 @@ void GameData::updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data,
     return globalHp;
   };
 
-  int allyTotalHp = 0;
-  const int allyRobotCount =
-      std::min(data.robot_health_size(), static_cast<int>(allyRoster.size()));
-  for (int i = 0; i < allyRobotCount; ++i) {
-    allyTotalHp += applyRobotSnapshot(i, allyRoster.at(i));
-  }
-
-  int enemyTotalHp = 0;
-  for (int i = 0; hasEnemySnapshot && i < enemyRoster.size(); ++i) {
-    enemyTotalHp += applyRobotSnapshot(i + allyRoster.size(), enemyRoster.at(i));
+  if (applyHealth) {
+    int allyTotalHp = 0;
+    const int allyRobotCount =
+        std::min(data.robot_health_size(), static_cast<int>(allyRoster.size()));
+    for (int i = 0; i < allyRobotCount; ++i) {
+      allyTotalHp += applyRobotSnapshot(i, allyRoster.at(i));
+    }
+    int enemyTotalHp = 0;
+    for (int i = 0; hasEnemySnapshot && i < enemyRoster.size(); ++i) {
+      enemyTotalHp += applyRobotSnapshot(i + allyRoster.size(), enemyRoster.at(i));
+    }
+    (isBluePerspective ? m_blueRobotTotalHP : m_redRobotTotalHP) = allyTotalHp;
+    if (hasEnemySnapshot) {
+      (isBluePerspective ? m_redRobotTotalHP : m_blueRobotTotalHP) = enemyTotalHp;
+    }
+    if (!fromLegacyEnvelope) {
+      m_robotHealthTiming.record();
+      refreshDataFreshness();
+    }
   }
 
   if (isBluePerspective) {
-    m_blueRobotTotalHP = allyTotalHp;
-    if (hasEnemySnapshot) {
-      m_redRobotTotalHP = enemyTotalHp;
-    }
     m_blueTeamStats.totalDamageDealt = data.total_damage_ally();
     if (hasEnemySnapshot || data.total_damage_enemy() > 0) {
       m_redTeamStats.totalDamageDealt = data.total_damage_enemy();
     }
   } else {
-    m_redRobotTotalHP = allyTotalHp;
-    if (hasEnemySnapshot) {
-      m_blueRobotTotalHP = enemyTotalHp;
-    }
     m_redTeamStats.totalDamageDealt = data.total_damage_ally();
     if (hasEnemySnapshot || data.total_damage_enemy() > 0) {
       m_blueTeamStats.totalDamageDealt = data.total_damage_enemy();
@@ -3078,7 +3088,8 @@ void GameData::updateGameStatus(const robomaster::GameStatus &data) {
 
   if (hasStage) {
     m_gameState.lastMqttStage = stage;
-    m_gameState.lastMqttStageUpdateTime = QDateTime::currentDateTimeUtc();
+    m_gameStatusTiming.record();
+    m_gameState.lastMqttStageUpdateTime = m_gameStatusTiming.receivedAtUtc;
   }
   if (hasCountdown) {
     m_gameState.lastMqttCountdownSec = static_cast<quint16>(data.stage_countdown_sec());
@@ -3110,6 +3121,9 @@ void GameData::updateGameStatus(const robomaster::GameStatus &data) {
       hasBlueScore ? static_cast<quint16>(data.blue_score()) : m_gameState.blueScore,
       round, hasPaused ? *m_gameState.lastMqttPaused : m_gameState.isPaused,
       settlement);
+  if (hasStage) {
+    refreshDataFreshness();
+  }
   notifyPeriodicRewards(previousStage, previousTime);
 }
 
@@ -3402,6 +3416,8 @@ void GameData::updateGroundRobotPosition(const robomaster::GroundRobotPosition &
         robot->posX = static_cast<float>(x);
         robot->posY = static_cast<float>(y) ;
         // 发出位置更新信号供小地图使用
+        robot->coordinateFreshness.record();
+        robot->coordinatesFromRadar = false;
         emit robotPositionUpdated(id, robot->posX, robot->posY, robot->angle, false);
     }
   };
@@ -3434,6 +3450,8 @@ void GameData::updateEnemyPositions(const robomaster::MapRobotData &data) {
         robot->posY = static_cast<float>(y) / 100.0f;
 
         // 发出位置更新信号供小地图使用
+        robot->coordinateFreshness.record();
+        robot->coordinatesFromRadar = false;
         emit robotPositionUpdated(id, robot->posX, robot->posY, robot->angle, false);
     }
   };
@@ -3872,20 +3890,26 @@ void GameData::updateVideoControl(const robomaster::VideoControl &data) {
 }
 
 void GameData::updateRobotPosition(const robomaster::RobotPosition &data) {
-  // 1.查找对应的机器人并更新内部 m_robots 管理的数据（默认当前机器人）
-  RobotData *robot = findRobotById(data.robot_id());
-  if (robot) {
-    robot->posX = data.x();
-    robot->posY = data.y();
-    robot->angle = data.yaw();
-    // RobotPosition 不携带高亮态；收到该包时清掉旧的雷达高亮，避免地图残留旧标记。
-    robot->isHighLight = 0;
-    robot->lastUpdateTime = QDateTime::currentDateTime();
-
-    // 2. 发出完整信号，确保 UI（小地图）获得 ID 和 高亮状态
-    emit robotPositionUpdated(robot->robotId, robot->posX, robot->posY, robot->angle,
-                              false);
+  if (!data.has_robot_id() || data.robot_id() > std::numeric_limits<quint8>::max() ||
+      !data.has_x() || !data.has_y() || !std::isfinite(data.x()) || !std::isfinite(data.y())) {
+    return;
   }
+  RobotData *robot = findRobotById(static_cast<quint8>(data.robot_id()));
+  if (!robot) {
+    return;
+  }
+  robot->posX = data.x();
+  robot->posY = data.y();
+  if (data.has_yaw() && std::isfinite(data.yaw())) {
+    robot->angle = data.yaw();
+  }
+  m_robotPositionTiming.record();
+  robot->coordinateFreshness = m_robotPositionTiming;
+  robot->coordinatesFromRadar = false;
+  robot->lastUpdateTime = m_robotPositionTiming.receivedAtUtc;
+  refreshDataFreshness();
+  emit robotPositionUpdated(robot->robotId, robot->posX, robot->posY, robot->angle,
+                            robot->isHighLight);
 }
 
 // 更新雷达发送位置信息
@@ -3901,9 +3925,8 @@ void GameData::updateRadarInfo(const robomaster::RadarInfoToClient &data) {
       (myTeam == TeamColor::RED) ? TeamColor::BLUE : TeamColor::RED;
   const QDateTime now = QDateTime::currentDateTime();
 
-  //构造12个机器人的ID
   QList<quint8> orderedRobotIds;
-  orderedRobotIds.reserve(12);
+  orderedRobotIds.reserve(2 * std::size(kRadarRobotBaseIds));
   for (quint8 baseId : kRadarRobotBaseIds) {
     orderedRobotIds.append(teamRobotId(baseId, enemyTeam));
   }
@@ -3914,29 +3937,51 @@ void GameData::updateRadarInfo(const robomaster::RadarInfoToClient &data) {
   //检查数据量是否正常
   const int packetCount = data.robot_info_size();
   const int expectedRobotCount = static_cast<int>(orderedRobotIds.size());
-  const int robotCount = qMin(packetCount, expectedRobotCount);
   if (packetCount != expectedRobotCount) {
     qWarning() << "RadarInfoToClient count mismatch, expected"
                << expectedRobotCount << "got" << packetCount;
+    return;
   }
 
-  //更新每个机器人的坐标
-  for (int i = 0; i < robotCount; ++i) {
+  // 只有可应用的雷达记录才刷新雷达时效。共享坐标单独记录写入来源。
+  TelemetryTiming packetTiming;
+  QList<RobotData *> updatedRobots;
+  for (int i = 0; i < expectedRobotCount; ++i) {
     RobotData *robot = findRobotById(orderedRobotIds.at(i));
     if (!robot) {
       continue;
     }
 
     const auto &info = data.robot_info(i);
-    robot->posX = static_cast<float>(info.target_pos_x()) / 100.0f;
-    robot->posY = static_cast<float>(info.target_pos_y()) / 100.0f;
-    robot->isHighLight = static_cast<quint8>(info.is_high_light());
+    const bool hasPosition = info.has_target_pos_x() && info.has_target_pos_y();
+    const bool hasHighlight = info.has_is_high_light() && info.is_high_light() <= 2;
+    if (!hasPosition && !hasHighlight) {
+      continue;
+    }
+    if (!packetTiming.elapsed.isValid()) {
+      packetTiming.record();
+    }
+    if (hasPosition) {
+      robot->coordinateFreshness = packetTiming;
+      robot->coordinatesFromRadar = true;
+      robot->posX = static_cast<float>(info.target_pos_x()) / 100.0f;
+      robot->posY = static_cast<float>(info.target_pos_y()) / 100.0f;
+    }
+    if (hasHighlight) {
+      robot->isHighLight = static_cast<quint8>(info.is_high_light());
+    }
     robot->lastUpdateTime = now;
-
+    updatedRobots.append(robot);
+  }
+  if (updatedRobots.isEmpty()) {
+    return;
+  }
+  m_radarTiming = packetTiming;
+  refreshDataFreshness();
+  for (const auto *robot : updatedRobots) {
     emit robotPositionUpdated(robot->robotId, robot->posX, robot->posY,
                               robot->angle, robot->isHighLight);
   }
-
   emitDataChanged();
 }
 
@@ -4284,7 +4329,24 @@ void GameData::update() {
   }
 }
 
+void GameData::refreshDataFreshness() {
+  const auto game = m_gameStatusTiming.state(kGameStatusTimeoutMs);
+  const auto position = m_robotPositionTiming.state(kRobotPositionTimeoutMs);
+  const auto health = m_robotHealthTiming.state(kRobotHealthTimeoutMs);
+  const auto radar = m_radarTiming.state(kRadarTimeoutMs);
+  if (game == m_gameStatusFreshnessState && position == m_robotPositionFreshnessState &&
+      health == m_robotHealthFreshnessState && radar == m_radarFreshnessState) {
+    return;
+  }
+  m_gameStatusFreshnessState = game;
+  m_robotPositionFreshnessState = position;
+  m_robotHealthFreshnessState = health;
+  m_radarFreshnessState = radar;
+  emit dataFreshnessChanged();
+}
+
 void GameData::onUpdateTimer() {
+    refreshDataFreshness();
     // 更新脱战状态 (6秒无伤害且无射击视为脱战)
     QDateTime now = QDateTime::currentDateTime();
     for (auto &robot : m_robots) {

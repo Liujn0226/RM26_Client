@@ -22,7 +22,8 @@ Rectangle {
     property real visualScale: 1.0
     // 4K 大地图的 Canvas 像素量较大，使用 Qt 私有 Canvas 线程，避免 10 Hz 雷达刷新占满 GUI 线程。
     property bool threadedCanvasRendering: false
-    property int radarAgeMs: root.model.radarAgeMs || 0
+    property int radarAgeMs: root.model.radarAgeMs ?? -1
+    readonly property bool radarStale: root.model.radarStale === true
     readonly property color allyColor: allyIsBlue ? "#4488FF" : "#FF4444"
     readonly property color allyLabelColor: allyIsBlue ? "#AACCFF" : "#FFCCCC"
     readonly property color allyStrokeColor: allyIsBlue ? "#6699FF" : "#FF6666"
@@ -235,8 +236,9 @@ Rectangle {
         color: "#111622"
         Text {
             anchors.centerIn: parent
-            text: "雷达 " + root.radarAgeMs + "ms"
-            color: root.radarAgeMs > 0 ? "#44AA66" : "#667788"
+            text: root.radarStale ? "雷达过期"
+                : (root.radarAgeMs < 0 ? "雷达待接收" : "雷达 " + root.radarAgeMs + "ms")
+            color: root.radarStale || root.radarAgeMs < 0 ? "#AAB4C0" : "#44AA66"
             font.pixelSize: 9 * root.visualScale
         }
     }
@@ -664,7 +666,9 @@ Rectangle {
         text: "等待雷达数据..."
         color: "#445566"
         font.pixelSize: 12 * root.visualScale
-        visible: root.radarAgeMs === 0 || (root.model.radarAgeMs === undefined && (!root.model.allyRobots || root.model.allyRobots.length === 0))
+        visible: root.radarAgeMs < 0
+            && (!root.model.allyRobots || root.model.allyRobots.length === 0)
+            && (!root.model.enemyRobots || root.model.enemyRobots.length === 0)
         z: 0
     }
 }
