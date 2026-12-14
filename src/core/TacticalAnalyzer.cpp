@@ -961,6 +961,7 @@ void TacticalAnalyzer::updateRadarData() {
         QVariantMap map = toVariantMap(mr);
         map["ageMs"] = ageMs >= 0 ? ageMs : 999999;
         map["number"] = robot.robotId % 100;
+        map["highlightState"] = robot.isHighLight;
         map["team"] = isAlly ? QStringLiteral("ally") : QStringLiteral("enemy");
         map["visible"] = true;
         map["predicted"] = false;

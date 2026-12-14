@@ -488,6 +488,7 @@ Item {
         z: 2
         delegate: Item {
             id: robotMarker
+            objectName: "radarRobotMarker"
 
             required property int key
             required property int robotId
@@ -495,7 +496,7 @@ Item {
             required property real posX
             required property real posY
             required property real angle
-            required property bool isHighLight
+            required property int isHighLight
             required property bool isDead
 
             //归一化
@@ -515,12 +516,26 @@ Item {
             x: robotMarker.normalizedPosX * root.width
             y: robotMarker.normalizedPosY * root.height //坐标中心是左上角，比赛显示来看
             z: 2
-            opacity: robotMarker.isDead ? 0.5 : 1.0
+            opacity: robotMarker.isDead || robotMarker.isHighLight === 2 ? 0.5 : 1.0
+
+            Text {
+                z: 3
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: -18 * root.scaleFactor
+                objectName: "radarOfflineLabel"
+                visible: robotMarker.isHighLight === 2
+                text: "定位离线"
+                color: "#FFD082"
+                style: Text.Outline
+                styleColor: "#20242A"
+                font.pixelSize: Math.max(8, 10 * root.scaleFactor)
+            }
 
             // 锁定线 (高亮显示)
             Image {
                 z: 2
-                visible: robotMarker.isHighLight
+                objectName: "radarHighlightRing"
+                visible: robotMarker.isHighLight > 0
                 source: "qrc:/images/minimap/map_robot_lockline.png"
                 anchors.centerIn: parent
                 width: sourceSize.width * root.scaleFactor * root.breathFactor * 0.75 * root.width / 270.0

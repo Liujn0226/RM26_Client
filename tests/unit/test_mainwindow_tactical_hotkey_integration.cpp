@@ -8,18 +8,32 @@
 #include <QImage>
 #include <QKeyEvent>
 #include <QPropertyAnimation>
+#include <QQmlEngine>
 #include <QQuickItem>
 #include <QQuickWidget>
 #include <QSignalSpy>
 #include <QWidget>
 #include <QTimer>
 #include <QtTest>
+#include <functional>
 
 #include "robomaster.pb.h"
 
 namespace {
 
 #ifdef RM_HAS_MQTT
+QQuickItem *findQuickItem(QQuickItem *root, const std::function<bool(QQuickItem *)> &matches) {
+  if (!root || matches(root)) {
+    return root;
+  }
+  for (auto *child : root->childItems()) {
+    if (auto *found = findQuickItem(child, matches)) {
+      return found;
+    }
+  }
+  return nullptr;
+}
+
 bool deliver(RM::NetworkManager *network, const QString &topic,
              const google::protobuf::MessageLite &message) {
   return QMetaObject::invokeMethod(
@@ -64,6 +78,82 @@ private slots:
   }
 
 #ifdef RM_HAS_MQTT
+  void testRadarHighlightStatesInBothMaps() {
+    RM::MainWindow window(nullptr, /*startBackgroundServices=*/false);
+    auto *gameData = window.findChild<GameData *>();
+    auto *network = window.findChild<RM::NetworkManager *>();
+    auto *mini = findPanel(window, QStringLiteral("MiniMap.qml"));
+    auto *page = window.findChild<QQuickWidget *>(QStringLiteral("tacticalPageWidget"));
+    QVERIFY(gameData && network && mini && page);
+    QVERIFY(mini->rootObject() && page->rootObject());
+    gameData->setMyRobotId(101);
+
+    auto *large = page->rootObject()->findChild<QQuickItem *>(QStringLiteral("tacticalLargeMap"));
+    QVERIFY(large);
+    auto *canvas = large->findChild<QQuickItem *>(QStringLiteral("radarRobotCanvas"));
+    QVERIFY(canvas);
+    auto *engine = page->engine();
+    const auto view = engine->newQObject(canvas);
+    const auto draw = view.property("drawRadarHighlight");
+    QVERIFY(draw.isCallable());
+
+    robomaster::GlobalUnitStatus health;
+    robomaster::RadarInfoToClient radar;
+    for (int i = 0; i < 8; ++i) {
+      health.add_robot_health(150);
+      auto *entry = radar.add_robot_info();
+      entry->set_target_pos_x(300 + 200 * i);
+      entry->set_target_pos_y(250 + 100 * i);
+    }
+    QVERIFY(deliver(network, QStringLiteral("GlobalUnitStatus"), health));
+
+    // 每次更新后 Repeater 都会重建标记，不能复用上一帧的指针。
+    const auto checkRobot = [&](int id, const char *team, int state) {
+      auto *marker = findQuickItem(mini->rootObject(), [id](QQuickItem *item) {
+        return item->objectName() == QStringLiteral("radarRobotMarker") &&
+               item->property("robotId").toInt() == id;
+      });
+      QVERIFY(marker);
+      QCOMPARE(marker->property("isHighLight").toInt(), state);
+      auto *ring = marker->findChild<QQuickItem *>(QStringLiteral("radarHighlightRing"));
+      auto *label = marker->findChild<QQuickItem *>(QStringLiteral("radarOfflineLabel"));
+      QVERIFY(ring && label);
+      QCOMPARE(ring->isVisible(), state > 0);
+      QCOMPARE(label->isVisible(), state == 2);
+      QCOMPARE(label->property("text").toString(), QStringLiteral("定位离线"));
+      QCOMPARE(marker->opacity(), state == 2 ? 0.5 : 1.0);
+
+      const auto robot = [&]() {
+        const auto list = view.property(QString::fromLatin1(team));
+        for (int i = 0; i < list.property("length").toInt(); ++i) {
+          const auto item = list.property(i);
+          if (item.property("number").toInt() == id % 100)
+            return item;
+        }
+        return QJSValue();
+      };
+      QTRY_VERIFY(robot().property("highlightState").isNumber());
+      QTRY_COMPARE(robot().property("highlightState").toInt(), state);
+
+      // 记录战术画布实际请求的圆环和文字，避免依赖字体及显卡的像素差异。
+      const auto ctx = engine->evaluate(QStringLiteral(
+          "({rings:0, label:'', beginPath(){}, arc(){}, stroke(){this.rings++},"
+          " fillText(text){this.label=text}})"));
+      const auto result = draw.callWithInstance(view, {ctx, robot(), 50, 50, 1});
+      QVERIFY2(!result.isError(), qPrintable(result.toString()));
+      QCOMPARE(ctx.property("rings").toInt(), state > 0 ? 1 : 0);
+      QCOMPARE(ctx.property("label").toString(), state == 2 ? QStringLiteral("定位离线") : QString());
+    };
+
+    for (int state : {0, 1, 2, 0}) {
+      radar.mutable_robot_info(0)->set_is_high_light(state);
+      radar.mutable_robot_info(4)->set_is_high_light((state + 1) % 3);
+      QVERIFY(deliver(network, QStringLiteral("RadarInfoToClient"), radar));
+      checkRobot(1, "enemyRobots", state);
+      checkRobot(101, "allyRobots", (state + 1) % 3);
+    }
+  }
+
   void testMqttFreshnessIsIndependentInHud() {
     RM::MainWindow window(nullptr, /*startBackgroundServices=*/false);
     auto *gameData = window.findChild<GameData *>();

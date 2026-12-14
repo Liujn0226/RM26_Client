@@ -304,6 +304,7 @@ Rectangle {
         // === 第 2、3 层：战术叠加画布 ===
         Canvas {
             id: mapCanvas
+            objectName: "radarRobotCanvas"
             anchors.fill: parent
             renderStrategy: root.threadedCanvasRendering
                 ? Canvas.Threaded : Canvas.Immediate
@@ -384,6 +385,7 @@ Rectangle {
                     var er = enemyRobots[e]
                     var ex = er.x * w
                     var ey = root.normalizedRobotScreenY(er) * h
+                    ctx.globalAlpha = er.highlightState === 2 ? 0.5 : 1.0
 
 
                     ctx.strokeStyle = root.enemyColor
@@ -411,7 +413,8 @@ Rectangle {
                     ctx.font = (22 * s) + "px sans-serif"
                     ctx.textAlign = "center"
                     ctx.textBaseline = "middle"
-                    ctx.fillText(root.robotNumberText(er), ex , ey )
+                    ctx.fillText(root.robotNumberText(er), ex, ey)
+                    drawRadarHighlight(ctx, er, ex, ey, s)
                 }
 
                 // --- 我方机器人 ---
@@ -420,6 +423,7 @@ Rectangle {
                     var ax = ar.x * w
                     var ay = root.normalizedRobotScreenY(ar) * h
                     var isSelf = root.isSelfRobot(ar)
+                    ctx.globalAlpha = ar.highlightState === 2 ? 0.5 : 1.0
 
                     // 外圈
                     ctx.strokeStyle = isSelf
@@ -448,7 +452,24 @@ Rectangle {
                     ctx.font = "bold " + (22 * s) + "px sans-serif"
                     ctx.textAlign = "center"
                     ctx.textBaseline = "middle"
-                    ctx.fillText(root.robotNumberText(ar), ax , ay )
+                    ctx.fillText(root.robotNumberText(ar), ax, ay)
+                    drawRadarHighlight(ctx, ar, ax, ay, s)
+                }
+            }
+
+            function drawRadarHighlight(ctx, robot, x, y, scale) {
+                ctx.globalAlpha = 1.0
+                if (robot.highlightState !== 1 && robot.highlightState !== 2)
+                    return
+                ctx.strokeStyle = "#ffd15c"
+                ctx.lineWidth = 1.5 * scale
+                ctx.beginPath()
+                ctx.arc(x, y, 15 * scale, 0, Math.PI * 2)
+                ctx.stroke()
+                if (robot.highlightState === 2) {
+                    ctx.fillStyle = "#ffd15c"
+                    ctx.font = (10 * scale) + "px sans-serif"
+                    ctx.fillText("定位离线", x, y + 22 * scale)
                 }
             }
 
