@@ -41,6 +41,25 @@ class ProtocolContractTest(unittest.TestCase):
         )
         return publisher, published
 
+    def test_global_unit_status_uses_receiver_perspective(self):
+        publisher, sent = self._publisher()
+        state = StateManager()
+        publisher.state_manager = state
+        self.assertEqual(state.robot_ids, [1, 3, 4, 7, 101, 103, 104, 107])
+        state.global_unit_status["robot_health"] = [101, 103, 104, 107, 201, 203, 204, 207]
+        state.global_unit_status["robot_bullets"] = [10, 11, 12, 13, 20, 21, 22, 23]
+        for self_id, expected_hp, expected_ammo in (
+            (1, [101, 103, 104, 107, 201, 203, 204, 207], [10, 11, 12, 13]),
+            (101, [201, 203, 204, 207, 101, 103, 104, 107], [20, 21, 22, 23]),
+        ):
+            publisher.current_robot_id = self_id
+            publisher._publish_global_unit_status(state.get_state())
+            topic, raw, _ = sent.pop()
+            self.assertEqual(topic, "GlobalUnitStatus")
+            packet = pb.GlobalUnitStatus.FromString(raw)
+            self.assertEqual(list(packet.robot_health), expected_hp)
+            self.assertEqual(list(packet.robot_bullets), expected_ammo)
+
     def test_penalty_info_matches_operator_and_uses_mqtt_warning_types(self):
         publisher, published = self._publisher()
         publisher.current_robot_id = 101

@@ -1076,6 +1076,46 @@ private slots:
     QCOMPARE(gameData.getBlueBase().virtualShield, static_cast<quint16>(75));
   }
 
+  void test2027GlobalUnitStatusPartialUpdates() {
+    for (const quint8 self : {1, 101}) {
+      GameData gameData;
+      gameData.setCurrentRobotId(self);
+      const bool blue = self == 101;
+      const QList<int> ids = blue ? QList<int>{101, 103, 104, 107, 1, 3, 4, 7}
+                                  : QList<int>{1, 3, 4, 7, 101, 103, 104, 107};
+      robomaster::GlobalUnitStatus initial;
+      initial.set_base_health(1400);
+      initial.set_enemy_base_health(1200);
+      initial.set_total_damage_ally(98);
+      initial.set_total_damage_enemy(52);
+      for (int i = 0; i < 8; ++i) initial.add_robot_health(100 + i);
+      gameData.updateGlobalUnitStatus(initial);
+      const auto valueAt = [&](int i) {
+        const auto *robot = gameData.getRobotById(ids.at(i));
+        return (i % 4 == 0) ? robot->allowedAmmo42mm : robot->allowedAmmo17mm;
+      };
+      QList<int> before;
+      for (int i = 0; i < 8; ++i) before.append(valueAt(i));
+      robomaster::GlobalUnitStatus delta;
+      for (int v : {21, 22, 23, 24}) delta.add_robot_bullets(v);
+      gameData.updateGlobalUnitStatus(delta);
+      for (int count : {3, 5}) {
+        robomaster::GlobalUnitStatus malformed;
+        for (int i = 0; i < count; ++i) malformed.add_robot_bullets(999);
+        for (int i = 0; i < 8; ++i) malformed.add_robot_health(100 + i);
+        gameData.updateGlobalUnitStatus(malformed);
+      }
+      for (int i = 0; i < 8; ++i) {
+        QCOMPARE(valueAt(i), i < 4 ? 21 + i : before.at(i));
+        QCOMPARE(gameData.getRobotById(ids.at(i))->tabGlobalCurrentHP, 100 + i);
+      }
+      QCOMPARE(gameData.getRedBase().currentHP, blue ? 1200 : 1400);
+      QCOMPARE(gameData.getBlueBase().currentHP, blue ? 1400 : 1200);
+      QCOMPARE(gameData.getRedTeamStats().totalDamageDealt, blue ? 52 : 98);
+      QCOMPARE(gameData.getBlueTeamStats().totalDamageDealt, blue ? 98 : 52);
+    }
+  }
+
   void test2027GlobalUnitStatusUsesFixedOutpostsAndFourRobotSlotsPerTeam() {
     for (const quint8 perspective : {1, 101}) {
       GameData gameData;
@@ -1106,6 +1146,18 @@ private slots:
         QVERIFY(robot->hasTabGlobalSnapshot);
         QCOMPARE(robot->tabGlobalCurrentHP, 101 + i);
       }
+
+      status.clear_robot_health();
+      for (int i = 0; i < 7; ++i) status.add_robot_health(11);
+      for (int i = 0; i < 4; ++i) status.add_robot_bullets(21 + i);
+      gameData.updateGlobalUnitStatus(status);
+      QCOMPARE(gameData.getRobotById(perspective)->tabGlobalCurrentHP, 101);
+      QCOMPARE(gameData.getRobotById(perspective)->allowedAmmo42mm, 21);
+      QCOMPARE(gameData.getRobotById(ids.at(2))->allowedAmmo17mm, 23);
+      status.add_robot_health(11);
+      status.add_robot_health(11);
+      gameData.updateGlobalUnitStatus(status);
+      QCOMPARE(gameData.getRobotById(perspective)->tabGlobalCurrentHP, 101);
 
       status.clear_outpost_r_health();
       status.set_outpost_b_health(0);

@@ -2560,10 +2560,18 @@ void GameData::updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data,
     }
   }
 
-  updateBaseHP(allyTeam, static_cast<quint16>(data.base_health()));
-  updateBaseStatus(allyTeam, static_cast<quint8>(data.base_status()));
-  if (hasEnemySnapshot) {
+  if (fromLegacyEnvelope || data.has_base_health()) {
+    updateBaseHP(allyTeam, static_cast<quint16>(data.base_health()));
+  }
+  if (fromLegacyEnvelope || data.has_base_status()) {
+    updateBaseStatus(allyTeam, static_cast<quint8>(data.base_status()));
+  }
+  if ((fromLegacyEnvelope && hasEnemySnapshot) ||
+      (!fromLegacyEnvelope && data.has_enemy_base_health())) {
     updateBaseHP(enemyTeam, static_cast<quint16>(data.enemy_base_health()));
+  }
+  if ((fromLegacyEnvelope && hasEnemySnapshot) ||
+      (!fromLegacyEnvelope && data.has_enemy_base_status())) {
     updateBaseStatus(enemyTeam, static_cast<quint8>(data.enemy_base_status()));
   }
 
@@ -2585,6 +2593,20 @@ void GameData::updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data,
     }
     if (data.has_outpost_b_health()) {
       updateOutpostHP(TeamColor::BLUE, static_cast<quint16>(data.outpost_b_health()));
+    }
+
+    if (data.robot_bullets_size() == allyRoster.size()) {
+      for (int i = 0; i < allyRoster.size(); ++i) {
+        if (auto *robot = findRobotById(allyRoster.at(i))) {
+          const auto ammo = static_cast<quint16>(qBound(0, data.robot_bullets(i), 65535));
+          if (i == 0) {
+            robot->allowedAmmo42mm = ammo;
+          } else {
+            robot->allowedAmmo17mm = ammo;
+          }
+          if (!applyHealth) emit robotDataUpdated(robot->robotId);
+        }
+      }
     }
   }
 
@@ -2612,7 +2634,7 @@ void GameData::updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data,
     robot->hasTabGlobalSnapshot = true;
     robot->tabHealthFromMqtt = !fromLegacyEnvelope;
 
-    if (topicIndex < data.robot_bullets_size()) {
+    if (fromLegacyEnvelope && topicIndex < data.robot_bullets_size()) {
       const int bullets = std::max(0, data.robot_bullets(topicIndex));
       if (robotId == 1 || robotId == 101) {
         robot->allowedAmmo42mm = static_cast<quint16>(bullets);
@@ -2658,16 +2680,13 @@ void GameData::updateGlobalUnitStatus(const robomaster::GlobalUnitStatus &data,
     }
   }
 
-  if (isBluePerspective) {
-    m_blueTeamStats.totalDamageDealt = data.total_damage_ally();
-    if (hasEnemySnapshot || data.total_damage_enemy() > 0) {
-      m_redTeamStats.totalDamageDealt = data.total_damage_enemy();
-    }
-  } else {
-    m_redTeamStats.totalDamageDealt = data.total_damage_ally();
-    if (hasEnemySnapshot || data.total_damage_enemy() > 0) {
-      m_blueTeamStats.totalDamageDealt = data.total_damage_enemy();
-    }
+  if (fromLegacyEnvelope || data.has_total_damage_ally()) {
+    auto &stats = isBluePerspective ? m_blueTeamStats : m_redTeamStats;
+    stats.totalDamageDealt = data.total_damage_ally();
+  }
+  if ((fromLegacyEnvelope && hasEnemySnapshot) || data.has_total_damage_enemy()) {
+    auto &stats = isBluePerspective ? m_redTeamStats : m_blueTeamStats;
+    stats.totalDamageDealt = data.total_damage_enemy();
   }
 
   emit myRobotUpdated();

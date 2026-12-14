@@ -134,11 +134,11 @@ class StateManager:
         self.positions = [
             {"x": 2.0, "y": 2.0, "angle": 0.0},   # 红方 1
             {"x": 5.0, "y": 2.0, "angle": 0.0},   # 红方 3
-            {"x": 8.0, "y": 2.0, "angle": 0.0},   # 红方 6
+            {"x": 8.0, "y": 2.0, "angle": 0.0},   # 红方 4
             {"x": 11.0, "y": 2.0, "angle": 0.0},  # 红方 7
             {"x": 17.0, "y": 10.0, "angle": 180.0}, # 蓝方 101
             {"x": 20.0, "y": 10.0, "angle": 180.0}, # 蓝方 103
-            {"x": 23.0, "y": 10.0, "angle": 180.0}, # 蓝方 106
+            {"x": 23.0, "y": 10.0, "angle": 180.0}, # 蓝方 104
             {"x": 26.0, "y": 10.0, "angle": 180.0}, # 蓝方 107
         ]
         self._initial_positions = [dict(position) for position in self.positions]
@@ -167,9 +167,9 @@ class StateManager:
         # 机器人 ID 顺序与 robot_health 列表索引保持一致
         default_robot_count = len(self.global_unit_status.get("robot_health", []))
         # 机器人 ID 列表：默认使用当前模拟器重点联调的 8 台机器人
-        # 红方: 1/3/6/7，蓝方: 101/103/106/107
+        # 红方: 1/3/4/7，蓝方: 101/103/104/107
         if default_robot_count == 8:
-            self.robot_ids = [1, 3, 6, 7, 101, 103, 106, 107]
+            self.robot_ids = [1, 3, 4, 7, 101, 103, 104, 107]
         else:
             # 兜底使用从 1 开始的连续 ID
             self.robot_ids = list(range(1, default_robot_count + 1))

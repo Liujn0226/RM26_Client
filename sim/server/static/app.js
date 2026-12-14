@@ -168,7 +168,7 @@ if (!hasSocketIo || !hasVue) {
         deployModeStatus: 0,
         // 每队的英雄部署状态（0 未部署 / 1 已部署）
         deployStatusByTeam: { red: 0, blue: 0 },
-        robotIds: [1, 3, 6, 7, 101, 103, 106, 107],
+        robotIds: [1, 3, 4, 7, 101, 103, 104, 107],
         globalSpecialMechanism: {
             mechanism_id: [1, 2],
             mechanism_time_sec: [0, 0]
@@ -553,11 +553,11 @@ if (!hasSocketIo || !hasVue) {
         minimapLegend: [
             { team: 'red', role: 'Hero', robotId: 1, icon: 'H' },
             { team: 'red', role: 'Infantry', robotId: 3, icon: 'I' },
-            { team: 'red', role: 'Scout', robotId: 6, icon: 'S' },
+            { team: 'red', role: 'Infantry', robotId: 4, icon: 'I' },
             { team: 'red', role: 'Sentry', robotId: 7, icon: 'T' },
             { team: 'blue', role: 'Hero', robotId: 101, icon: 'H' },
             { team: 'blue', role: 'Infantry', robotId: 103, icon: 'I' },
-            { team: 'blue', role: 'Scout', robotId: 106, icon: 'S' },
+            { team: 'blue', role: 'Infantry', robotId: 104, icon: 'I' },
             { team: 'blue', role: 'Sentry', robotId: 107, icon: 'T' }
         ]
     },
@@ -1233,8 +1233,8 @@ if (!hasSocketIo || !hasVue) {
         },
         getTeamRobotIds(team) {
             return team === 'blue'
-                ? [101, 103, 106, 107]
-                : [1, 3, 6, 7];
+                ? [101, 103, 104, 107]
+                : [1, 3, 4, 7];
         },
         getTeamRobotCards(team) {
             return this.getTeamRobotIds(team)
@@ -2388,7 +2388,7 @@ if (!hasSocketIo || !hasVue) {
             const roleMap = {
                 1: { icon: 'H', label: 'Hero' },
                 3: { icon: 'I', label: 'Infantry' },
-                6: { icon: 'S', label: 'Scout' },
+                4: { icon: 'I', label: 'Infantry' },
                 7: { icon: 'T', label: 'Sentry' }
             };
             const role = roleMap[robotId % 100] || { icon: 'R', label: 'Robot' };
