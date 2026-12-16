@@ -15,6 +15,7 @@
 #include <QDateTime>
 #include <QMetaObject>
 #include <QTcpSocket>
+#include <QNetworkProxy>
 #include <QThreadPool>
 #include <QUrl>
 
@@ -35,122 +36,167 @@ bool isHighRateVideoMessage(const QString &topic, const QByteArray &payload) {
 // 构造函数 / 析构函数
 // ============================================================================
 
-MqttManager::MqttManager(QObject *parent) : QObject(parent) {
-  m_client = nullptr;
-  // 初始化重连定时器
-  m_reconnectTimer = new QTimer(this);
-  m_reconnectTimer->setInterval(m_reconnectInterval);
-  connect(m_reconnectTimer, &QTimer::timeout, this, &MqttManager::tryReconnect);
+#ifdef RM_HAS_MQTT
+// 工作线程在连接或等待 SUBACK 时保留句柄。切换身份不会销毁正在使用的句柄。
+struct MqttManager::Session {
+  MqttManager *owner;
+  quint64 generation;
+  std::atomic_bool cancelled{false};
+  MQTTClient handle = nullptr;
+
+  Session(MqttManager *owner, quint64 generation)
+      : owner(owner), generation(generation) {}
+
+  ~Session() {
+    if (handle) {
+      if (MQTTClient_isConnected(handle))
+        MQTTClient_disconnect(handle, 100);
+      MQTTClient_destroy(&handle);
+    }
+  }
+};
+
+namespace {
+// Windows 对关闭端口的 TCP 连接可能等待数秒。只在后台做有界探测。
+bool brokerPortReady(const QUrl &url) {
+  if (url.scheme() != QStringLiteral("tcp") || url.port() <= 0)
+    return true;
+  QTcpSocket probe;
+  probe.setProxy(QNetworkProxy::NoProxy);
+  probe.connectToHost(url.host(), static_cast<quint16>(url.port()));
+  return probe.waitForConnected(180);
 }
 
-MqttManager::~MqttManager() { disconnect(); }
+int subscribeAll(MQTTClient handle, const QStringList &topics) {
+  if (topics.isEmpty())
+    return MQTTCLIENT_SUCCESS;
 
-// ============================================================================
-// 连接管理
-// ============================================================================
+  // Paho 在返回时把每个主题的 SUBACK 授权结果写回 qos 数组。
+  QList<QByteArray> names;
+  QList<char *> pointers;
+  QList<int> qos(topics.size(), 1);
+  names.reserve(topics.size());
+  for (const auto &topic : topics) {
+    names.append(topic.toUtf8());
+    pointers.append(names.last().data());
+  }
+  const int rc = MQTTClient_subscribeMany(handle, static_cast<int>(topics.size()),
+                                          pointers.data(), qos.data());
+  if (rc != MQTTCLIENT_SUCCESS) {
+    qWarning() << "MqttManager: batch subscription failed, rc=" << rc;
+    return rc == MQTT_BAD_SUBSCRIBE ? rc : MQTTCLIENT_FAILURE;
+  }
+  for (qsizetype i = 0; i < topics.size(); ++i) {
+    if (qos[i] < 0 || qos[i] > 2) {
+      qWarning() << "MqttManager: subscription refused" << topics[i] << qos[i];
+      return MQTT_BAD_SUBSCRIBE;
+    }
+  }
+  return MQTTCLIENT_SUCCESS;
+}
+} // namespace
+#endif
+
+MqttManager::MqttManager(QObject *parent) : QObject(parent) {
+  m_connectPool.setMaxThreadCount(1);
+  m_reconnectTimer = new QTimer(this);
+  m_reconnectTimer->setSingleShot(true);
+  m_reconnectTimer->setInterval(kReconnectIntervalMs);
+#ifdef RM_HAS_MQTT
+  connect(m_reconnectTimer, &QTimer::timeout, this, &MqttManager::tryReconnect);
+#endif
+}
+
+MqttManager::~MqttManager() {
+  disconnect();
+  m_connectPool.waitForDone();
+}
 
 void MqttManager::connectToBrokerAsync(const QString &serverUri,
-                                       const QString &clientId) {
+                                       const QString &clientId,
+                                       const QStringList &topics) {
 #ifdef RM_HAS_MQTT
-  if (m_connecting) {
-    qWarning() << "MqttManager: connectToBroker already in progress, skipping";
-    emit connectCompleted(false, QStringLiteral("Connection already in progress"));
-    return;
-  }
-  m_connecting = true;
-  emit connectingStarted();
-
+  if (m_connecting || m_session || m_reconnectTimer->isActive())
+    disconnect();
   m_serverUri = serverUri;
   m_clientId = clientId;
-
-  // 创建 MQTT 客户端（指定 MQTT 3.1.1 版本）
-  MQTTClient_createOptions opts = MQTTClient_createOptions_initializer;
-  opts.MQTTVersion = MQTTVERSION_3_1_1;
-  int rc = MQTTClient_createWithOptions(&m_client, m_serverUri.toUtf8().constData(),
-                                        m_clientId.toUtf8().constData(),
-                                        MQTTCLIENT_PERSISTENCE_NONE, nullptr, &opts);
-  if (rc != MQTTCLIENT_SUCCESS) {
-    qWarning() << "MqttManager: Failed to create MQTT client, rc=" << rc;
-    emit errorOccurred(QString("Failed to create MQTT client: %1").arg(rc));
-    m_connecting = false;
-    emit connectCompleted(false, QString("Failed to create MQTT client: %1").arg(rc));
-    return;
-  }
-
-  // 设置回调函数
-  rc =
-      MQTTClient_setCallbacks(m_client, this, connectionLostCallback,
-                              messageArrivedCallback, deliveryCompleteCallback);
-  if (rc != MQTTCLIENT_SUCCESS) {
-    qWarning() << "MqttManager: Failed to set callbacks, rc=" << rc;
-    emit errorOccurred(QString("Failed to set callbacks: %1").arg(rc));
-    m_connecting = false;
-    emit connectCompleted(false, QString("Failed to set callbacks: %1").arg(rc));
-    return;
-  }
-
-  // 配置连接选项
-  MQTTClient_connectOptions connOpts = MQTTClient_connectOptions_initializer;
-  connOpts.keepAliveInterval = 20; // 心跳间隔 20秒
-  connOpts.cleansession = 1;       // 每次连接清除会话
-  connOpts.connectTimeout = 2;     // 连接超时 2秒，避免 UI 在切换机器人时长时间卡顿
-  connOpts.MQTTVersion = MQTTVERSION_3_1_1;  // 使用 MQTT 3.1.1（大多数 broker 要求）
-
-  // 连接到 Broker
-  qDebug() << "MqttManager: Connecting to" << m_serverUri;
-  qInfo() << "MqttManager: Using clientId=" << m_clientId;
-
-  // 预检：尝试解析 URI 并测试 TCP 连通性
-  QUrl url(m_serverUri);
-  if (!url.isValid()) {
-    qWarning() << "MqttManager: [DIAGNOSIS] Invalid URI format:" << m_serverUri;
-  } else {
-    qDebug() << "MqttManager: Parsed host=" << url.host() << "port=" << url.port();
-
-    // 切换机器人时会频繁切换 clientId，这里避免做 5s 的同步 TCP 预检，
-    // 否则 UI 线程会明显卡顿；实际连通性由 MQTTClient_connect 返回值兜底。
-    qDebug() << "MqttManager: Skip blocking TCP preflight check";
-  }
-
-  // 真正异步执行 MQTTClient_connect：后台线程执行 TCP 连接，
-  // 主线程通过 onConnectCompleted 接收结果，完全无阻塞。
-  QThreadPool::globalInstance()->start([this, connOpts]() mutable {
-    int result = MQTTClient_connect(m_client, &connOpts);
-    QMetaObject::invokeMethod(this, [this, result]() {
-      onConnectCompleted(result);
-    }, Qt::QueuedConnection);
-  });
+  m_topics = topics;
+  m_topics.removeDuplicates();
+  beginConnect();
 #else
   Q_UNUSED(serverUri);
   Q_UNUSED(clientId);
-  qWarning() << "MqttManager: MQTT disabled at compile time";
+  Q_UNUSED(topics);
   emit connectCompleted(false, QStringLiteral("MQTT disabled at compile time"));
 #endif
 }
 
-void MqttManager::disconnect() {
-  m_reconnectTimer->stop();
-
 #ifdef RM_HAS_MQTT
-  if (m_client && m_connected) {
-    // 缩短断开等待，降低切换机器人时 UI 卡顿感
-    MQTTClient_disconnect(m_client, 100);
-    m_connected = false;
-    emit connectionStateChanged(false);
-  }
+void MqttManager::beginConnect() {
+  m_connecting = true;
+  m_session = std::make_shared<Session>(this, ++m_generation);
+  const auto session = m_session;
+  qInfo() << "MqttManager: Using clientId=" << m_clientId;
+  m_connectPool.start([this, session, uri = m_serverUri, id = m_clientId,
+                       topics = m_topics]() {
+    int rc = MQTTCLIENT_FAILURE;
+    if (brokerPortReady(QUrl(uri)) && !session->cancelled) {
+      MQTTClient_createOptions opts = MQTTClient_createOptions_initializer;
+      opts.MQTTVersion = MQTTVERSION_3_1_1;
+      rc = MQTTClient_createWithOptions(&session->handle, uri.toUtf8().constData(),
+                                        id.toUtf8().constData(),
+                                        MQTTCLIENT_PERSISTENCE_NONE, nullptr, &opts);
+      if (rc == MQTTCLIENT_SUCCESS && !session->cancelled) {
+        // 限制 Broker 接受连接却不回应订阅时的等待时间（Paho 最小值）。
+        MQTTClient_setCommandTimeout(session->handle, 5000);
+        rc = MQTTClient_setCallbacks(session->handle, session.get(),
+                                     connectionLostCallback, messageArrivedCallback,
+                                     deliveryCompleteCallback);
+      }
+      if (rc == MQTTCLIENT_SUCCESS && !session->cancelled) {
+        MQTTClient_connectOptions options = MQTTClient_connectOptions_initializer;
+        options.keepAliveInterval = 20;
+        options.cleansession = 1;
+        options.connectTimeout = 1;
+        options.MQTTVersion = MQTTVERSION_3_1_1;
+        rc = MQTTClient_connect(session->handle, &options);
+      }
+      if (rc == MQTTCLIENT_SUCCESS && !session->cancelled) {
+        qInfo() << "MqttManager: Connected successfully, clientId=" << id;
+        rc = subscribeAll(session->handle, topics);
+      }
+    }
 
-  if (m_client) {
-    MQTTClient_destroy(&m_client);
-    m_client = nullptr;
-  }
+    if (session->cancelled)
+      return;
+    QMetaObject::invokeMethod(this, [this, generation = session->generation, rc]() {
+      if (generation == m_generation)
+        onConnectCompleted(rc);
+    }, Qt::QueuedConnection);
+  });
+  emit connectingStarted();
+}
 #endif
 
-  qDebug() << "MqttManager: Disconnected";
+void MqttManager::disconnect() {
+  m_reconnectTimer->stop();
+  ++m_generation;
+#ifdef RM_HAS_MQTT
+  if (m_session)
+    m_session->cancelled = true;
+#endif
+  m_connectPool.clear();
+  m_connecting = false;
+  const bool wasConnected = m_connected;
+  m_connected = false;
+  m_session.reset();
+  if (wasConnected)
+    emit connectionStateChanged(false);
 }
 
 bool MqttManager::isConnected() const {
 #ifdef RM_HAS_MQTT
-  return m_connected && m_client && MQTTClient_isConnected(m_client);
+  return m_connected && m_session && MQTTClient_isConnected(m_session->handle);
 #else
   return false;
 #endif
@@ -167,7 +213,7 @@ bool MqttManager::subscribe(const QString &topic, int qos) {
   }
 
 #ifdef RM_HAS_MQTT
-  int rc = MQTTClient_subscribe(m_client, topic.toUtf8().constData(), qos);
+  int rc = MQTTClient_subscribe(m_session->handle, topic.toUtf8().constData(), qos);
   if (rc != MQTTCLIENT_SUCCESS) {
     qWarning() << "MqttManager: Failed to subscribe to" << topic
                << ", rc=" << rc;
@@ -215,7 +261,7 @@ bool MqttManager::publish(const QString &topic, const QByteArray &payload,
   pubmsg.retained = 0;
 
   MQTTClient_deliveryToken token;
-  int rc = MQTTClient_publishMessage(m_client, topic.toUtf8().constData(),
+  int rc = MQTTClient_publishMessage(m_session->handle, topic.toUtf8().constData(),
                                      &pubmsg, &token);
   const qint64 publishQueuedMs = QDateTime::currentMSecsSinceEpoch();
   if (rc != MQTTCLIENT_SUCCESS) {
@@ -241,7 +287,7 @@ bool MqttManager::publish(const QString &topic, const QByteArray &payload,
   qint64 waitMs = 0;
   if (waitForCompletionMs > 0) {
     const qint64 waitStartMs = QDateTime::currentMSecsSinceEpoch();
-    rc = MQTTClient_waitForCompletion(m_client, token,
+    rc = MQTTClient_waitForCompletion(m_session->handle, token,
                                       static_cast<unsigned long>(waitForCompletionMs));
     waitMs = QDateTime::currentMSecsSinceEpoch() - waitStartMs;
     if (rc != MQTTCLIENT_SUCCESS) {
@@ -301,8 +347,9 @@ int MqttManager::messageArrivedCallback(void *context, char *topicName,
                                         int topicLen,
                                         MQTTClient_message *message) {
   Q_UNUSED(topicLen);
-  MqttManager *self = static_cast<MqttManager *>(context);
-  if (!self) {
+  const auto *session = static_cast<Session *>(context);
+  MqttManager *self = session ? session->owner : nullptr;
+  if (!self || session->cancelled) {
     MQTTClient_freeMessage(&message);
     MQTTClient_free(topicName);
     return 1;
@@ -347,7 +394,10 @@ int MqttManager::messageArrivedCallback(void *context, char *topicName,
 
   QMetaObject::invokeMethod(
       self,
-      [self, topic, payload, payloadSha1, receivedMs, observeMessage]() {
+      [self, generation = session->generation, topic, payload, payloadSha1,
+       receivedMs, observeMessage]() {
+        if (generation != self->m_generation)
+          return;
         if (observeMessage) {
           emit self->messageObserved(topic, payload.size(), payloadSha1,
                                      receivedMs);
@@ -362,22 +412,23 @@ int MqttManager::messageArrivedCallback(void *context, char *topicName,
 }
 
 void MqttManager::connectionLostCallback(void *context, char *cause) {
-  MqttManager *self = static_cast<MqttManager *>(context);
-  if (!self)
+  const auto *session = static_cast<Session *>(context);
+  MqttManager *self = session ? session->owner : nullptr;
+  if (!self || session->cancelled)
     return;
 
   QString reason = cause ? QString::fromUtf8(cause) : "Unknown";
   QMetaObject::invokeMethod(
       self,
-      [self, reason]() {
+      [self, generation = session->generation, reason]() {
+        if (generation != self->m_generation || !self->m_connected)
+          return;
         self->m_connected = false;
+        self->m_reconnectTimer->start();
         qWarning() << "MqttManager: Connection lost, reason:" << reason;
 
         emit self->connectionStateChanged(false);
         emit self->errorOccurred(QString("Connection lost: %1").arg(reason));
-
-        // 通过 QObject 所在线程启动重连定时器，避免 Paho 回调线程直接碰 Qt timer
-        self->m_reconnectTimer->start();
       },
       Qt::QueuedConnection);
 }
@@ -395,6 +446,10 @@ void MqttManager::deliveryCompleteCallback(void *context,
 
 void MqttManager::onConnectCompleted(int rc) {
   m_connecting = false;
+  m_reconnectTimer->stop();
+  if (rc == MQTTCLIENT_SUCCESS &&
+      (!m_session || !MQTTClient_isConnected(m_session->handle)))
+    rc = MQTTCLIENT_FAILURE;
 
   if (rc != MQTTCLIENT_SUCCESS) {
     qWarning() << "MqttManager: Failed to connect, rc=" << rc;
@@ -402,13 +457,14 @@ void MqttManager::onConnectCompleted(int rc) {
         QStringLiteral("MQTT connect failed (rc=%1, clientId=%2, broker=%3)")
             .arg(rc)
             .arg(m_clientId, m_serverUri);
-    bool shouldRetry = true;
+    // 仅传输失败和服务器暂不可用时重试。身份、凭据和权限错误需修正配置。
+    const bool shouldRetry = rc == MQTTCLIENT_FAILURE ||
+                             rc == MQTTCLIENT_DISCONNECTED || rc == 3 || rc == 136;
 
     // CONNACK 错误码诊断 (Paho MQTT C 返回码 1-5 表示 broker 拒绝)
     if (rc == 1) {
       qWarning() << "MqttManager: [DIAGNOSIS] CONNACK(1): Bad protocol version";
       errorDetail = QStringLiteral("MQTT CONNACK(1): bad protocol version");
-      shouldRetry = false;
     } else if (rc == 2) {
       qWarning() << "MqttManager: [DIAGNOSIS] CONNACK(2): Identifier rejected - clientId '"
                  << m_clientId << "' was rejected by broker";
@@ -423,18 +479,15 @@ void MqttManager::onConnectCompleted(int rc) {
                          "if the ID is correct, check engine custom-client registration, "
                          "client IP whitelist, or active broker address.")
               .arg(m_clientId, m_serverUri);
-      shouldRetry = false;
     } else if (rc == 3) {
       qWarning() << "MqttManager: [DIAGNOSIS] CONNACK(3): Server unavailable";
       errorDetail = QStringLiteral("MQTT CONNACK(3): server unavailable");
     } else if (rc == 4) {
       qWarning() << "MqttManager: [DIAGNOSIS] CONNACK(4): Bad username or password";
       errorDetail = QStringLiteral("MQTT CONNACK(4): bad username or password");
-      shouldRetry = false;
     } else if (rc == 5) {
       qWarning() << "MqttManager: [DIAGNOSIS] CONNACK(5): Not authorized";
       errorDetail = QStringLiteral("MQTT CONNACK(5): not authorized");
-      shouldRetry = false;
     } else if (rc == 133) {
       qWarning() << "MqttManager: [DIAGNOSIS] CONNACK(133): Client identifier not valid - clientId '"
                  << m_clientId << "' was rejected by broker";
@@ -444,85 +497,48 @@ void MqttManager::onConnectCompleted(int rc) {
           QStringLiteral("MQTT CONNACK(133): clientId=%1 not valid for broker=%2. "
                          "Check network.client_robot_id or RM_CLIENT_ROBOT_ID.")
               .arg(m_clientId, m_serverUri);
-      shouldRetry = false;
     } else if (rc == 134) {
       qWarning() << "MqttManager: [DIAGNOSIS] CONNACK(134): Bad username or password";
       errorDetail = QStringLiteral("MQTT CONNACK(134): bad username or password");
-      shouldRetry = false;
     } else if (rc == 135) {
       qWarning() << "MqttManager: [DIAGNOSIS] CONNACK(135): Not authorized";
       errorDetail = QStringLiteral("MQTT CONNACK(135): not authorized");
-      shouldRetry = false;
     } else if (rc == 136) {
       qWarning() << "MqttManager: [DIAGNOSIS] CONNACK(136): Server unavailable";
       errorDetail = QStringLiteral("MQTT CONNACK(136): server unavailable");
-    } else if (rc == -1) {
-      qWarning() << "MqttManager: [DIAGNOSIS] Network/transport error (code: -1)";
-      qWarning() << "MqttManager: [SUGGESTION] This usually means:";
-      qWarning() << "  - TCP connection refused (broker not running)";
-      qWarning() << "  - Network unreachable";
-      qWarning() << "  - SSL/TLS handshake failure (if using ssl://)";
-      errorDetail = QStringLiteral("MQTT transport error (rc=-1): connection refused/unreachable");
+    } else if (rc == MQTT_BAD_SUBSCRIBE) {
+      errorDetail = QStringLiteral("MQTT subscription refused by broker");
     } else if (rc < 0) {
-      qWarning() << "MqttManager: [DIAGNOSIS] Network/transport error (code:" << rc << ")";
       errorDetail = QStringLiteral("MQTT transport error (rc=%1)").arg(rc);
     }
 
-    // 清理失败的客户端句柄，避免下次重连时创建新句柄导致旧句柄泄漏
-    if (m_client) {
-      MQTTClient_destroy(&m_client);
-      m_client = nullptr;
-    }
-
-    if (shouldRetry && m_retryCount < 3) {
-      m_retryCount++;
+    ++m_generation;
+    m_session.reset();
+    if (shouldRetry)
       m_reconnectTimer->start();
-    } else if (m_retryCount >= 3) {
-      qWarning() << "MqttManager: Max retry attempts reached, giving up";
-      m_retryCount = 0;
-    }
 
+    const auto generation = m_generation;
     emit errorOccurred(errorDetail);
-    emit connectCompleted(false, errorDetail);
+    if (generation == m_generation)
+      emit connectCompleted(false, errorDetail);
     return;
   }
 
-  // 连接成功
   m_connected = true;
-  m_retryCount = 0;
-  m_reconnectTimer->stop();
-  qDebug() << "MqttManager: Connected successfully";
+  for (const auto &topic : m_topics)
+    qDebug() << "MqttManager: Subscribed to" << topic;
+  qInfo() << "MqttManager: subscriptions ready, count=" << m_topics.size()
+          << "clientId=" << m_clientId;
+  const auto generation = m_generation;
   emit connectionStateChanged(true);
-  emit connectCompleted(true, QString());
+  if (generation == m_generation)
+    emit connectCompleted(true, QString());
 }
-
-// ============================================================================
-// 重连逻辑
-// ============================================================================
 
 void MqttManager::tryReconnect() {
-  if (isConnected()) {
-    m_reconnectTimer->stop();
+  if (m_connecting || isConnected() || m_serverUri.isEmpty())
     return;
-  }
-
-  if (m_connecting) {
-    qDebug() << "MqttManager: Reconnect skipped, already connecting";
-    return;
-  }
-
   qDebug() << "MqttManager: Attempting to reconnect...";
-
-#ifdef RM_HAS_MQTT
-  // 销毁旧客户端
-  if (m_client) {
-    MQTTClient_destroy(&m_client);
-    m_client = nullptr;
-  }
-#endif
-
-  // 重新连接
-  connectToBrokerAsync(m_serverUri, m_clientId);
+  beginConnect();
 }
-
 #endif // RM_HAS_MQTT

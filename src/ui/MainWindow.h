@@ -244,9 +244,6 @@ private:
   void startServices();    // 启动网络监听、模拟器等服务
   void finishServicesStartup(bool mqttModeEnabled); // 完成网络/视频/模拟器启动
   void setupDevHooks();    // 开发态 hooks 初始化
-  void scheduleMqttReconnect(const QString &error);
-  void cancelScheduledMqttReconnect();
-  void triggerScheduledMqttReconnect();
 
   // --- 界面创建方法 ---
   void createTopArea();    // 创建顶部信息区域（胜利点、经济、比分）
@@ -482,10 +479,6 @@ private:
   int m_exchangeHintVisualScaleKey = -1; // 缓存上次缩放键，避免重复刷样式
 
   // --- MQTT 启动状态 ---
-  QStringList m_mqttCandidates;      // MQTT clientId 候选列表
-  int m_mqttCandidateIndex = 0;      // 当前 MQTT clientId 候选索引
-  QString m_mqttUri;                 // MQTT Broker URI
-  QString m_lastMqttConnectError;     // 最近一次 MQTT 连接错误，用于最终失败日志
   bool m_mqttIsBootstrapMode = false; // 是否处于首次启动引导模式
   bool m_servicesStarted = false;     // 初始网络/视频/模拟器服务是否已完成启动
 
@@ -518,7 +511,6 @@ private:
   QTimer *m_updateTimer = nullptr;            // 主循环刷新定时器
   QTimer *m_videoConnectionTimer = nullptr;   // 图传连接超时检测定时器
   QTimer *m_popupRaiseTimer = nullptr;        // 弹窗抬升防抖定时器
-  QTimer *m_mqttReconnectTimer = nullptr;     // MQTT 首次连接失败后的后台重试定时器
   GameData *m_gameData = nullptr;             // 比赛数据模型单例
   NetworkManager *m_networkManager = nullptr; // 网络通信管理器
   RM::TacticalAnalyzer *m_tacticalAnalyzer = nullptr; // 战术分析引擎

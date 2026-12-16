@@ -970,9 +970,6 @@ void NetworkManager::startMqtt(const QString &brokerUri,
         m_mqttManager, &MqttManager::connectionStateChanged, this,
         [this](bool connected) {
           if (connected) {
-            qDebug()
-                << "NetworkManager: MQTT connected, subscribing to topics...";
-            subscribeToTopics();
             // 启动 MQTT 消息日志会话
             MqttLogger::instance()->startSession();
           } else {
@@ -989,7 +986,7 @@ void NetworkManager::startMqtt(const QString &brokerUri,
   }
 
   // 异步连接到 Broker（非阻塞，结果通过 mqttConnectCompleted 信号通知）
-  m_mqttManager->connectToBrokerAsync(brokerUri, clientId);
+  m_mqttManager->connectToBrokerAsync(brokerUri, clientId, mqttTopics());
 }
 
 void NetworkManager::stopMqtt() {
@@ -1002,11 +999,8 @@ bool NetworkManager::isMqttConnected() const {
   return m_mqttManager && m_mqttManager->isConnected();
 }
 
-void NetworkManager::subscribeToTopics() {
-  if (!m_mqttManager)
-    return;
-
-  QStringList topics = {
+QStringList NetworkManager::mqttTopics() {
+  return {
       "GameStatus",             // 比赛全局状态
       "GlobalUnitStatus",       // 全局单位状态
       "GlobalLogisticsStatus",  // 全局后勤信息
@@ -1025,17 +1019,12 @@ void NetworkManager::subscribeToTopics() {
       "CustomByteBlock",        // 机器人自定义上传数据流
       "TechCoreMotionStateSync", // 科技核心运动状态同步
       "RobotPerformanceSelectionSync", // 性能体系状态同步
-      "Event",                  // 事件通知
       "CustomRobotData",         // 自定义机器人数据
       "RuneStatusSync",         // 能量机关状态同步
       "SentryStatusSync",       // 哨兵姿态与弱化状态
       "DartSelectTargetStatusSync", // 飞镖目标选择状态同步
       "SentryCtrlResult",       // 哨兵控制结果
   };
-
-  for (const QString &topic : topics) {
-    m_mqttManager->subscribe(topic, 1);
-  }
 }
 
 void NetworkManager::processMqttMessage(const QString &topic,

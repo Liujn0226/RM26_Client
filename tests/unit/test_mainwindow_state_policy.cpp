@@ -18,23 +18,6 @@ private slots:
              QStringLiteral("6"));
   }
 
-  void testTransientMqttFailuresScheduleRetry() {
-    QVERIFY(RM::MainWindowStatePolicy::shouldScheduleMqttRetry(
-        QStringLiteral("MQTT transport error (rc=-1): connection refused/unreachable")));
-    QVERIFY(RM::MainWindowStatePolicy::shouldScheduleMqttRetry(
-        QStringLiteral("MQTT CONNACK(3): server unavailable")));
-    QVERIFY(RM::MainWindowStatePolicy::shouldScheduleMqttRetry(
-        QStringLiteral("MQTT transport error (rc=-3): timed out")));
-  }
-
-  void testPermanentMqttFailuresDoNotScheduleRetry() {
-    QVERIFY(!RM::MainWindowStatePolicy::shouldScheduleMqttRetry(
-        QStringLiteral("MQTT CONNACK(2): identifier rejected for clientId=6")));
-    QVERIFY(!RM::MainWindowStatePolicy::shouldScheduleMqttRetry(
-        QStringLiteral("MQTT CONNACK(5): not authorized")));
-    QVERIFY(!RM::MainWindowStatePolicy::shouldScheduleMqttRetry(QString()));
-  }
-
   void testSiloPanelVisibleOnlyForAerialInMainView() {
     using RM::MainWindowStatePolicy::shouldShowSiloPanel;
 

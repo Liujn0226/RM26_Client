@@ -409,9 +409,9 @@ private:
   void parseCustomByteBlock(const QByteArray &data);
 
   /**
-   * @brief 订阅所有需要的 MQTT Topic
+   * @brief 首次连接和重连共用的订阅列表
    */
-  void subscribeToTopics();
+  static QStringList mqttTopics();
 
   void routeCustomByteBlock(const QByteArray &data);
 

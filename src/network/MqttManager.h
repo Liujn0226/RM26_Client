@@ -16,13 +16,15 @@
 // Qt 头文件
 // ============================================================================
 #include <QByteArray>
-#include <QMap>
+#include <QStringList>
+#include <QThreadPool>
 #include <QObject>
 #include <QString>
 #include <QTimer>
 #include <QtGlobal>
 
 #include <atomic>
+#include <memory>
 
 // ============================================================================
 // Paho MQTT C 头文件
@@ -66,8 +68,10 @@ public:
    *          调用线程不会被阻塞，避免了 UI 卡顿。
    * @param serverUri 服务器地址，格式 "tcp://ip:port"
    * @param clientId 客户端 ID
+   * @param topics 每次连接后重新订阅的主题，收到全部 SUBACK 才通知成功。
    */
-  void connectToBrokerAsync(const QString &serverUri, const QString &clientId);
+  void connectToBrokerAsync(const QString &serverUri, const QString &clientId,
+                            const QStringList &topics = {});
 
   /**
    * @brief 断开连接
@@ -148,7 +152,12 @@ signals:
 
 private:
   // --- MQTT 客户端句柄 ---
-  MQTTClient m_client; // Paho MQTT 客户端句柄
+  struct Session;
+  std::shared_ptr<Session> m_session;
+  QThreadPool m_connectPool;
+  quint64 m_generation = 0; // 屏蔽已停止或已切换身份的旧会话回调
+  QStringList m_topics;
+  void beginConnect();
 
   // --- 连接配置 ---
   QString m_serverUri;      // 服务器地址
@@ -158,8 +167,7 @@ private:
 
   // --- 重连定时器 ---
   QTimer *m_reconnectTimer = nullptr; // 自动重连定时器
-  int m_retryCount = 0;               // 重连尝试计数（最多3次）
-  int m_reconnectInterval = 5000;     // 重连间隔 (ms)
+  static constexpr int kReconnectIntervalMs = 200;
 
   // 视频消息只保留每秒一次的 DevHooks/延迟观测，避免数百条/秒的 trace
   // 压垮 UI，同时不破坏 messageObserved 的诊断契约。
@@ -172,6 +180,7 @@ private:
   static void deliveryCompleteCallback(void *context,
                                        MQTTClient_deliveryToken token);
 
+#ifdef RM_HAS_MQTT
 private slots:
   /**
    * @brief 尝试重新连接
@@ -183,6 +192,7 @@ private slots:
    * @param rc MQTTClient_connect 返回值
    */
   void onConnectCompleted(int rc);
+#endif
 };
 
 #endif // MQTTMANAGER_H

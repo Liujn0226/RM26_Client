@@ -1,6 +1,8 @@
 #include "network/MqttManager.h"
 #ifdef RM_HAS_MQTT
 #include "network/NetworkManager.h"
+#include <QTcpServer>
+#include <QTcpSocket>
 #include "robomaster.pb.h"
 
 namespace {
@@ -39,6 +41,76 @@ class TestMqttManager : public QObject {
 
 private slots:
 #ifdef RM_HAS_MQTT
+  void testRetryPolicyUsesBrokerReturnCodes() {
+    MqttManager manager;
+    auto *timer = manager.findChild<QTimer *>();
+    QVERIFY(timer && timer->isSingleShot());
+    QVERIFY(timer->interval() > 0 && timer->interval() <= 250);
+    for (int rc : {-1, -3, 3, 136, -1, -1}) {
+      QVERIFY(QMetaObject::invokeMethod(&manager, "onConnectCompleted",
+                                        Qt::DirectConnection, Q_ARG(int, rc)));
+      QVERIFY(timer->isActive());
+    }
+    for (int rc : {1, 2, 4, 5, 133, 134, 135, MQTT_BAD_SUBSCRIBE}) {
+      QVERIFY(QMetaObject::invokeMethod(&manager, "onConnectCompleted",
+                                        Qt::DirectConnection, Q_ARG(int, rc)));
+      QVERIFY(!timer->isActive());
+      QVERIFY(!manager.isConnected());
+    }
+  }
+
+  void testPartialSubscriptionRefusalDoesNotReportReady() {
+    // 最小 MQTT 3.1.1 测试端，只处理本例的短 CONNECT 与双主题 SUBSCRIBE。
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    connect(&server, &QTcpServer::newConnection, &server, [&server]() {
+      auto *socket = server.nextPendingConnection();
+      connect(socket, &QTcpSocket::readyRead, socket, [socket]() {
+        if (socket->bytesAvailable() < 2)
+          return;
+        const int size = 2 + static_cast<quint8>(socket->peek(2).at(1));
+        if (socket->bytesAvailable() < size)
+          return;
+        const auto packet = socket->read(size);
+        if (packet[0] == 0x10) {
+          socket->write(QByteArray::fromHex("20020000")); // CONNACK 成功
+        } else if (static_cast<quint8>(packet[0]) == 0x82) {
+          // SUBACK 沿用报文 ID，第一个主题成功，第二个拒绝。
+          socket->write(QByteArray::fromHex("9004") + packet.mid(2, 2) +
+                        QByteArray::fromHex("0180"));
+        }
+      });
+    });
+    MqttManager manager;
+    QSignalSpy completed(&manager, &MqttManager::connectCompleted);
+    QSignalSpy changed(&manager, &MqttManager::connectionStateChanged);
+    manager.connectToBrokerAsync(
+        QStringLiteral("tcp://127.0.0.1:%1").arg(server.serverPort()),
+        QStringLiteral("test"), {QStringLiteral("a"), QStringLiteral("b")});
+    QTRY_COMPARE_WITH_TIMEOUT(completed.count(), 1, 2000);
+    QVERIFY(!completed.first().at(0).toBool());
+    QVERIFY(completed.first().at(1).toString().contains("subscription refused"));
+    QVERIFY(changed.isEmpty());
+    QVERIFY(!manager.isConnected());
+    QVERIFY(!manager.findChild<QTimer *>()->isActive());
+  }
+
+  void testStopIgnoresInFlightConnection() {
+    MqttManager manager;
+    QSignalSpy completed(&manager, &MqttManager::connectCompleted);
+    QSignalSpy attempts(&manager, &MqttManager::connectingStarted);
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    manager.connectToBrokerAsync(
+        QStringLiteral("tcp://127.0.0.1:%1").arg(server.serverPort()),
+        QStringLiteral("cancel-test"));
+    manager.disconnect();
+    QTest::qWait(450);
+    QCOMPARE(attempts.count(), 1);
+    QCOMPARE(completed.count(), 0);
+    QVERIFY(!manager.isConnected());
+  }
+
   void testCustomBlockRoutesAndLimits() {
     GameData game;
     game.setMyRobotId(1);

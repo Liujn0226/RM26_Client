@@ -92,7 +92,6 @@ namespace RM {
 
 namespace {
 
-constexpr int kMqttReconnectIntervalMs = 5000;
 
 bool keyboardMouseTraceEnabled() {
   return qEnvironmentVariableIsSet("RM_KEYBOARD_MOUSE_TRACE");
@@ -650,14 +649,6 @@ void MainWindow::initializeCore() {
   m_networkManager =
       new NetworkManager(m_gameData, this, config.isKeyboardMouseEnabled());
 
-#ifdef RM_HAS_MQTT
-  m_mqttReconnectTimer = new QTimer(this);
-  m_mqttReconnectTimer->setSingleShot(true);
-  m_mqttReconnectTimer->setInterval(kMqttReconnectIntervalMs);
-  connect(m_mqttReconnectTimer, &QTimer::timeout, this,
-          &MainWindow::triggerScheduledMqttReconnect);
-#endif
-
   // 启动默认机器人身份以配置/环境变量为准，避免硬编码回落到 R3。
   m_selectedRobotTypeFromSettings = settingsRobotTypeLabel(
       static_cast<quint8>(config.getClientRobotId()));
@@ -791,8 +782,10 @@ void MainWindow::setupDevHooks() {
     qWarning() << "MainWindow: RM26_ENABLE_DEVTOOLS is OFF, runtime dev hooks are not compiled";
   }
 #endif  // RM26_ENABLE_DEVTOOLS
+}
 
-  // MQTT 连接完成信号必须在 DEVTOOLS 外面，否则非dev构建下收不到回调
+// --- 信号-槽集中绑定 ---
+void MainWindow::setupConnections() {
 #ifdef RM_HAS_MQTT
   connect(m_networkManager, &NetworkManager::mqttConnectCompleted, this,
           [this](bool success, const QString &error) {
@@ -803,10 +796,7 @@ void MainWindow::setupDevHooks() {
             }
           });
 #endif  // RM_HAS_MQTT
-}
 
-// --- 信号-槽集中绑定 ---
-void MainWindow::setupConnections() {
   // QML 上下文属性改在 initializeLayout 中绑定，确保初始化顺序正确。
 
   // --- GameData 信号 ---
@@ -1239,15 +1229,9 @@ void MainWindow::startServices() {
     qInfo() << "MainWindow: MQTT bootstrap broker=" << uri
             << "clientId candidates=" << clientIdCandidates;
     if (m_networkManager && !clientIdCandidates.isEmpty()) {
-      // 异步 MQTT 启动：逐个尝试候选 clientId，主线程不阻塞
-      m_mqttCandidates = clientIdCandidates;
-      m_mqttCandidateIndex = 0;
-      m_mqttUri = uri;
-      m_lastMqttConnectError.clear();
+      m_tryingMqttClientId = clientIdCandidates.first();
       m_mqttIsBootstrapMode = true;
-      qInfo() << "MainWindow: async MQTT try clientId"
-              << m_mqttCandidates.at(0) << "(1/" << m_mqttCandidates.size() << ")";
-      m_networkManager->startMqtt(uri, m_mqttCandidates.at(0));
+      m_networkManager->startMqtt(uri, m_tryingMqttClientId);
       // onMqttBootstrapCompleted 回调处理后续启动流程
       return;
     }
@@ -1303,65 +1287,6 @@ void MainWindow::finishServicesStartup(bool mqttModeEnabled) {
   }
 }
 
-void MainWindow::scheduleMqttReconnect(const QString &error) {
-#ifdef RM_HAS_MQTT
-  if (!m_mqttReconnectTimer || !m_networkManager) {
-    return;
-  }
-
-  if (!RM::MainWindowStatePolicy::shouldScheduleMqttRetry(error)) {
-    qInfo() << "MainWindow: skip MQTT auto-retry for non-transient failure:"
-            << error;
-    return;
-  }
-
-  if (m_networkManager->isMqttConnected()) {
-    cancelScheduledMqttReconnect();
-    return;
-  }
-
-  if (m_mqttReconnectTimer->isActive()) {
-    qDebug() << "MainWindow: MQTT reconnect already scheduled in"
-             << m_mqttReconnectTimer->remainingTime() << "ms";
-    return;
-  }
-
-  qWarning() << "MainWindow: scheduling MQTT reconnect in"
-             << m_mqttReconnectTimer->interval() << "ms"
-             << "robotType=" << m_selectedRobotTypeFromSettings
-             << "lastError=" << error;
-  m_mqttReconnectTimer->start();
-#else
-  Q_UNUSED(error);
-#endif
-}
-
-void MainWindow::cancelScheduledMqttReconnect() {
-#ifdef RM_HAS_MQTT
-  if (m_mqttReconnectTimer && m_mqttReconnectTimer->isActive()) {
-    m_mqttReconnectTimer->stop();
-  }
-#endif
-}
-
-void MainWindow::triggerScheduledMqttReconnect() {
-#ifdef RM_HAS_MQTT
-  if (!m_networkManager) {
-    return;
-  }
-
-  if (m_networkManager->isMqttConnected()) {
-    cancelScheduledMqttReconnect();
-    return;
-  }
-
-  qInfo() << "MainWindow: triggering scheduled MQTT reconnect"
-          << "robotType=" << m_selectedRobotTypeFromSettings
-          << "broker=" << m_mqttUri;
-  restartMqttForRobotType(m_selectedRobotTypeFromSettings);
-#endif
-}
-
 // --- 异步 MQTT 连接回调 ---
 
 void MainWindow::onMqttBootstrapCompleted(bool success, const QString &error) {
@@ -1371,73 +1296,23 @@ void MainWindow::onMqttBootstrapCompleted(bool success, const QString &error) {
             << "video receiver will not be rebound";
     return;
   }
-  if (m_mqttCandidates.isEmpty()) {
-    qWarning() << "MainWindow: MQTT candidates list is empty, falling back to UDP";
-    finishServicesStartup(false);
-    return;
-  }
-  auto candidateAt = [this](int idx) {
-    return (idx >= 0 && idx < m_mqttCandidates.size())
-      ? m_mqttCandidates.at(idx) : QStringLiteral("?");
-  };
+  // 网络层负责后续重试。首轮失败仍启动原有备用服务，重连时不重复启动。
   if (success) {
-    cancelScheduledMqttReconnect();
-    m_activeMqttClientId = candidateAt(m_mqttCandidateIndex);
-    m_lastMqttConnectError.clear();
-    qInfo() << "MainWindow: MQTT bootstrap success, clientId=" << m_activeMqttClientId;
-    finishServicesStartup(true);
-  } else {
-    m_lastMqttConnectError = error;
-    qWarning() << "MainWindow: MQTT bootstrap failed for clientId"
-               << candidateAt(m_mqttCandidateIndex) << ":" << error;
-    m_networkManager->stopMqtt();
-    m_mqttCandidateIndex++;
-    if (m_mqttCandidateIndex < m_mqttCandidates.size()) {
-      qInfo() << "MainWindow: async MQTT try next clientId"
-              << candidateAt(m_mqttCandidateIndex)
-              << "(" << (m_mqttCandidateIndex + 1) << "/" << m_mqttCandidates.size() << ")";
-      m_networkManager->startMqtt(m_mqttUri, candidateAt(m_mqttCandidateIndex));
-    } else {
-      qWarning() << "MainWindow: All MQTT candidates failed, falling back to UDP"
-                 << "broker=" << m_mqttUri
-                 << "candidates=" << m_mqttCandidates
-                 << "lastError=" << m_lastMqttConnectError;
-      scheduleMqttReconnect(m_lastMqttConnectError);
-      finishServicesStartup(false);
-    }
+    m_activeMqttClientId = m_tryingMqttClientId;
+    m_tryingMqttClientId.clear();
   }
+  finishServicesStartup(success);
 }
 
 void MainWindow::onMqttSwitchCompleted(bool success, const QString &error) {
-  if (success) {
-    cancelScheduledMqttReconnect();
-    // 显式身份切换时采用正在尝试的 clientId；自动重连没有 switch
-    // clientId，必须保留当前身份，不能把活动身份覆盖为空。
-    m_activeMqttClientId = MainWindowStatePolicy::resolvedActiveMqttClientId(
-        m_activeMqttClientId, m_tryingMqttClientId);
-    m_lastMqttConnectError.clear();
-    qDebug() << "MainWindow: MQTT switch success, clientId=" << m_activeMqttClientId;
-  } else {
-    m_lastMqttConnectError = error;
-    qWarning() << "MainWindow: MQTT switch failed for clientId"
-               << m_tryingMqttClientId << ":" << error;
-    m_networkManager->stopMqtt();
-    m_mqttCandidateIndex++;
-    if (m_mqttCandidateIndex < m_mqttCandidates.size()) {
-      // 保存下一个要尝试的 clientId
-      m_tryingMqttClientId = m_mqttCandidates.at(m_mqttCandidateIndex);
-      qInfo() << "MainWindow: async MQTT switch try next clientId"
-              << m_tryingMqttClientId
-              << "(" << (m_mqttCandidateIndex + 1) << "/" << m_mqttCandidates.size() << ")";
-      m_networkManager->startMqtt(m_mqttUri, m_tryingMqttClientId);
-    } else {
-      qWarning() << "MainWindow: All MQTT switch candidates failed:"
-                 << m_mqttCandidates
-                 << "broker=" << m_mqttUri
-                 << "lastError=" << m_lastMqttConnectError;
-      scheduleMqttReconnect(m_lastMqttConnectError);
-    }
+  if (!success) {
+    qWarning() << "MainWindow: MQTT unavailable:" << error;
+    return;
   }
+  m_activeMqttClientId = MainWindowStatePolicy::resolvedActiveMqttClientId(
+      m_activeMqttClientId, m_tryingMqttClientId);
+  m_tryingMqttClientId.clear();
+  qInfo() << "MainWindow: MQTT ready, clientId=" << m_activeMqttClientId;
 }
 
 // 将 SettingsPanel 的机器人类型转换为基础 ID
@@ -1501,7 +1376,6 @@ void MainWindow::restartMqttForRobotType(const QString &robotType) {
   if (candidates.isEmpty()) {
     return;
   }
-  cancelScheduledMqttReconnect();
   if (candidates.first() == m_activeMqttClientId && m_networkManager &&
       m_networkManager->isMqttConnected()) {
     qDebug() << "MainWindow: MQTT clientId unchanged:" << m_activeMqttClientId;
@@ -1519,21 +1393,9 @@ void MainWindow::restartMqttForRobotType(const QString &robotType) {
     // 断开当前 MQTT 连接
     m_networkManager->stopMqtt();
 
-    // 异步切换：逐个尝试候选 clientId，主线程不阻塞
-    m_mqttCandidates = candidates;
-    m_mqttCandidateIndex = 0;
-    m_mqttUri = uri;
-    m_lastMqttConnectError.clear();
     m_mqttIsBootstrapMode = false;
-    // 保存正在尝试连接的 clientId，以便回调时直接使用
     m_tryingMqttClientId = candidates.first();
-    if (!m_mqttCandidates.isEmpty()) {
-      qInfo() << "MainWindow: async MQTT switch try clientId"
-              << m_mqttCandidates.at(0) << "(1/" << m_mqttCandidates.size() << ")";
-      m_networkManager->startMqtt(uri, m_mqttCandidates.at(0));
-    } else {
-      qWarning() << "MainWindow: MQTT switch candidates list is empty";
-    }
+    m_networkManager->startMqtt(uri, m_tryingMqttClientId);
   }
 #elif defined(RM_HAS_QT_MQTT)
   if (!m_mqttClient) {
@@ -7348,7 +7210,12 @@ void MainWindow::onCommonCommandRequested(int commandType, int param) {
 void MainWindow::onSettingsLogoutRequested() {
   resetKeyboardMouseControlState(true);
   m_exchangeHintLoginActive = false;
-  cancelScheduledMqttReconnect();
+#ifdef RM_HAS_MQTT
+  if (m_networkManager)
+    m_networkManager->stopMqtt();
+  m_tryingMqttClientId.clear();
+  m_activeMqttClientId.clear();
+#endif
   qDebug() << "Settings requested logout current robot";
   if (m_qmlExchangePanel) {
     m_qmlExchangePanel->hide();

@@ -15,19 +15,6 @@ inline QString resolvedActiveMqttClientId(const QString &currentClientId,
                                              : normalizedSwitchClientId;
 }
 
-inline bool shouldScheduleMqttRetry(const QString &error) {
-  const QString normalizedError = error.trimmed().toLower();
-  if (normalizedError.isEmpty()) {
-    return false;
-  }
-
-  return normalizedError.contains(QStringLiteral("transport error")) ||
-         normalizedError.contains(QStringLiteral("server unavailable")) ||
-         normalizedError.contains(QStringLiteral("connection refused")) ||
-         normalizedError.contains(QStringLiteral("unreachable")) ||
-         normalizedError.contains(QStringLiteral("timed out"));
-}
-
 inline bool shouldShowSiloPanel(int robotId, GameStage stage,
                                 bool tacticalMode) {
   const int normalizedRobotId = robotId >= 100 ? robotId - 100 : robotId;

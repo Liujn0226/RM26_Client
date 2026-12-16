@@ -5,7 +5,10 @@
 #include "widgets/HeroVideoWidget.h"
 
 #include <QApplication>
+#include <QElapsedTimer>
 #include <QImage>
+#include <QProcess>
+#include <QTcpServer>
 #include <QKeyEvent>
 #include <QPropertyAnimation>
 #include <QQmlEngine>
@@ -210,6 +213,64 @@ private slots:
       checkRobot(1, "enemyRobots", state);
       checkRobot(101, "allyRobots", (state + 1) % 3);
     }
+  }
+
+  void testMqttReconnectRestoresHudWithinOneSecond() {
+    const QString exe = qEnvironmentVariable("RM_TEST_MOSQUITTO_EXE");
+    if (exe.isEmpty())
+      QSKIP("Set RM_TEST_MOSQUITTO_EXE to run the isolated broker restart test");
+
+    RM::MainWindow window(nullptr, /*startBackgroundServices=*/false);
+    auto *game = window.findChild<GameData *>();
+    auto *network = window.findChild<RM::NetworkManager *>();
+    auto *tab = findPanel(window, QStringLiteral("TabStatsPanel.qml"));
+    QVERIFY(game && network && tab && tab->rootObject());
+    game->setMyRobotId(101);
+
+    QTcpServer probe;
+    QVERIFY(probe.listen(QHostAddress::LocalHost, 0));
+    const auto port = QString::number(probe.serverPort());
+    probe.close();
+    QProcess broker;
+    broker.setProgram(exe);
+    broker.setArguments({QStringLiteral("-p"), port});
+    // 首次启动时 Broker 不可用，随后验证已连接状态下的两次停启。
+    network->startMqtt(QStringLiteral("tcp://127.0.0.1:") + port, QStringLiteral("101"));
+    auto *client = network->findChild<MqttManager *>();
+    QVERIFY(client);
+    QSignalSpy results(network, &RM::NetworkManager::mqttConnectCompleted);
+    QTRY_VERIFY_WITH_TIMEOUT(!results.isEmpty(), 2000);
+    QVERIFY(!results.first().first().toBool());
+    int round = 0;
+    for (int downMs : {100, 350, 1800}) {
+      QTest::qWait(downMs);
+      QElapsedTimer elapsed;
+      elapsed.start(); // 保守计入本机 Broker 进程启动时间
+      broker.start();
+      QVERIFY(broker.waitForStarted(1000));
+      QTRY_VERIFY_WITH_TIMEOUT(network->isMqttConnected(), 1000);
+      const auto readyMs = elapsed.elapsed();
+      QCOMPARE(broker.state(), QProcess::Running);
+
+      // 经真实 Broker 回送全新的数据，旧面板数值不能让下一轮误通过。
+      robomaster::GlobalUnitStatus hp;
+      for (int i = 0; i < 8; ++i)
+        hp.add_robot_health(101 + i + round);
+      QVERIFY(client->publish(QStringLiteral("GlobalUnitStatus"),
+                              QByteArray::fromStdString(hp.SerializeAsString()), 0, 0));
+      const int expected = 410 + 4 * round;
+      QTRY_COMPARE_WITH_TIMEOUT(tab->rootObject()->property("blueRobotTotalHP").toInt(),
+                                expected, 1000);
+      const auto hudMs = elapsed.elapsed();
+      qInfo() << "MQTT recovery: round" << round << "ready_ms" << readyMs
+              << "hud_ms" << hudMs << "blueRobotTotalHP" << expected;
+      QVERIFY(hudMs <= 1000);
+      broker.kill();
+      QVERIFY(broker.waitForFinished(2000));
+      QTRY_VERIFY_WITH_TIMEOUT(!network->isMqttConnected(), 1000);
+      ++round;
+    }
+    network->stopMqtt();
   }
 
   void testMqttFreshnessIsIndependentInHud() {
