@@ -4973,7 +4973,7 @@ void MainWindow::resetKeyboardMouseControlState(bool sendNeutral) {
 
 // ============================================================================
 // 前哨站状态 -> CustomControl (0x0311) 转发给机器人
-// CustomControl 载荷（10 字节，不超过协议规定的 30 字节上限）：
+// CustomControl 载荷（10 字节，不超过协议规定的 60 字节上限）：
 //   字节 0：    command_type（0x01 = outpost_status）
 //   字节 1：    enemy_team（0=RED，1=BLUE）
 //   字节 2-3：  outpost_hp（uint16，大端序）

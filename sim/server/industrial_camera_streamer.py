@@ -13,7 +13,7 @@
 
 功能说明:
     - 使用 FFmpeg 将视频转码为 H.264 Annex-B 格式
-    - 切成 ~300B 分片，末尾追加 1 字节 packetId (0..255 回绕)
+    - 切成最多 299B 的分片，末尾追加 1 字节 packetId (0..255 回绕)
     - 封装成 CustomByteBlock protobuf，发到 MQTT topic "CustomByteBlock"
     - 支持手动开始/停止推流 (与图传控制独立)
     - 复用 resources/videos 目录的视频文件
@@ -22,8 +22,7 @@
     每个 CustomByteBlock.data = [H264 分片字节] + [1 字节 packetId]
     - 末字节 packetId 用于丢包检测 (feedH264Frame: data.back())
     - 前面所有字节为 H264 Annex-B 码流片段 (任意大小均可，H264Decoder 内部累积重组)
-    - 无需 303B wrapper (客户端仅在 data.size()==303 且带 0x0a 0xac 0x02 前缀时才剥头，
-      其它大小原样处理)
+    - data 含 packetId 最多 300 字节，无需额外包装
     - H264 码流须含 SPS/PPS/IDR (h264_mp4toannexb 保证)，解码器 reset 后等到 IDR 才出图
 """
 
@@ -46,8 +45,8 @@ class IndustrialCameraStreamer:
 
     # 每个分片的 H264 字节数 (不含末尾 packetId 字节)。
     # 工业相机链路走 CustomByteBlock topic，但业务语义上仍保持“视频上传 -> 协议分片发送”。
-    # 默认按协议习惯使用 300B 分片；如需临时调试可通过构造参数覆盖。
-    FRAGMENT_SIZE = 300
+    # CustomByteBlock.data 的 300 字节限额包含末尾 1 字节 packetId。
+    FRAGMENT_SIZE = 299
 
     # H.264 编码器候选 (按优先级)。客户端 H264Decoder 严格要求真 IDR (NAL type 5)，
     # 某些 libx264 构建版本（如部分 Homebrew 版本）默认启用 open-gop，只产生非 IDR 的 I 帧，
@@ -148,7 +147,7 @@ class IndustrialCameraStreamer:
             value = int(fragment_size) if fragment_size is not None else cls.FRAGMENT_SIZE
         except (TypeError, ValueError):
             value = cls.FRAGMENT_SIZE
-        return max(1, value)
+        return min(cls.FRAGMENT_SIZE, max(1, value))
 
     # ------------------------------------------------------------------ #
     # 生命周期 / 状态机 (镜像 VideoStreamer)

@@ -30,6 +30,27 @@
 [配置说明](../getting-started/configuration.md)。全新克隆应从 `config.example.json` 生成本地配置，
 现场值只放在被 Git 忽略的 `config.json`、环境变量或本地 profile 中。
 
+### 自定义数据接口
+
+长度只计算 Protobuf 内层 `data`，包含队内头或视频序号。外层消息的字段号和长度编码不计入限额。
+
+- 下行 `0x0310` 对应 `CustomByteBlock`。每包 1 到 300 字节，按到达顺序逐包分发。50 Hz 是预期下发频率，客户端不按到包间隔丢包。
+- 上行 `0x0311` 对应 `CustomControl`。调用 `NetworkManager::sendCustomControl` 发送 1 到 60 字节。MQTT 构建中的原始字节入口 `sendData` 也使用同一检查。返回成功仅表示 MQTT 发布成功。
+
+队内格式确定后，在连接前调用 `setCustomBlockClassifier` 注册识别函数。函数检查完整数据，按队内协议验证标识、版本和结构，返回一个 `CustomBlockRoute` 值。
+
+| 返回值 | 去向 |
+| --- | --- |
+| `Team` | 通过 `customByteBlockReceived` 交给队内模块，保留原始字节 |
+| `Video` | 只交给 `customVideoPayloadReceived` |
+| `LegacyStatus` | 只交给旧状态解析器 |
+| `Reject` | 丢弃 |
+
+未注册时沿用旧兼容行为，转发给视频链并对 28 到 100 字节的包尝试旧状态解析。此时不会触发队内信号。
+旧相机的特殊双层封装（内层恰好 303 字节且以 `0A AC 02` 开头）剥头后只送视频。模拟器每片最多 299 字节视频加 1 字节序号。
+
+`TestMqttManager` 默认运行离线分流和边界测试。将 `RM_TEST_MQTT_PORT` 设为**独立本机测试 Broker** 的监听端口后，会额外运行收发测试，发送 100 个测试字节块并校验内容与顺序。测试中的 `TEST` 前缀只用于构造样本。
+
 ### 部署环境
 
 部署环境回答“这次在哪里运行”：引擎版本、客户端构建、网卡、Broker、白名单、防火墙、视频

@@ -6,6 +6,7 @@ import unittest
 from google.protobuf import descriptor_pb2
 
 import robomaster_pb2 as pb
+from server.industrial_camera_streamer import IndustrialCameraStreamer
 from server.mqtt_publisher import MQTTPublisher
 from server.state_manager import StateManager
 
@@ -40,6 +41,24 @@ class ProtocolContractTest(unittest.TestCase):
             lambda topic, payload, qos=1: published.append((topic, payload, qos))
         )
         return publisher, published
+
+    def test_camera_fragment_budget_includes_packet_id(self):
+        for requested in (None, 300, 512):
+            with self.subTest(requested=requested):
+                publisher, sent = self._publisher()
+                camera = IndustrialCameraStreamer(publisher, fragment_size=requested)
+                camera.packet_id = 255
+                stream = bytes(range(256)) * 3
+                pending = bytearray(stream)
+                self.assertEqual(camera._drain_ready_fragments(pending), 2)
+                chunks = []
+                for topic, raw, qos in sent:
+                    self.assertEqual((topic, qos), ("CustomByteBlock", 0))
+                    block = pb.CustomByteBlock.FromString(raw).data
+                    self.assertEqual(len(block), 300)
+                    chunks.append(block)
+                self.assertEqual([c[-1] for c in chunks], [255, 0])
+                self.assertEqual(b"".join(c[:-1] for c in chunks) + pending, stream)
 
     def test_global_unit_status_uses_receiver_perspective(self):
         publisher, sent = self._publisher()

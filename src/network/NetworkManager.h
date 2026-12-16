@@ -37,6 +37,7 @@
 
 #ifdef RM_HAS_MQTT
 #include "MqttManager.h" // MQTT 客户端管理器
+#include <functional>
 #endif
 
 namespace RM {
@@ -169,13 +170,21 @@ public:
    * @brief 检查 MQTT 是否已连接
    */
   bool isMqttConnected() const;
+
+  // 0x0310：按队内约定识别完整 data（含队内头）。不注册时保留旧图传和状态兼容路径。
+  enum class CustomBlockRoute { Team, Video, LegacyStatus, Reject };
+  using CustomBlockClassifier = std::function<CustomBlockRoute(const QByteArray &)>;
+  void setCustomBlockClassifier(CustomBlockClassifier classifier);
+
+  // 0x0311：data 限 1..60 字节，返回 MQTT 发布结果，不代表对端已处理。
+  bool sendCustomControl(const QByteArray &data);
 #endif
 
   // --- 数据发送 ---
 
   /**
    * @brief 发送原始字节数据
-   * @details 直接发送 QByteArray 到指定目标地址。
+   * @details MQTT 构建统一委托 sendCustomControl，UDP 构建按指定地址发送。
    *          适用于已经序列化好的数据或自定义协议数据。
    *
    * @param data    待发送的字节数组
@@ -337,6 +346,9 @@ signals:
   void customVideoPayloadReceived(const QByteArray &data);
 
 #ifdef RM_HAS_MQTT
+  // 0x0310：只转发分类器明确识别的队内包，原样保留二进制数据。
+  void customByteBlockReceived(const QByteArray &data);
+
   /**
    * @brief MQTT 消息被客户端本地观测到
    * @details 该时间戳来自客户端本机 MQTT 回调，不代表赛事引擎发布时刻。
@@ -401,7 +413,10 @@ private:
    */
   void subscribeToTopics();
 
+  void routeCustomByteBlock(const QByteArray &data);
+
   // --- MQTT 成员变量 ---
+  CustomBlockClassifier m_customBlockClassifier;
   MqttManager *m_mqttManager = nullptr; ///< MQTT 客户端管理器
 #endif
 

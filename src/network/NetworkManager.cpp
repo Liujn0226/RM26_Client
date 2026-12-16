@@ -32,11 +32,16 @@
 #include <cstring>
 #include <QDateTime>
 #include <algorithm>
+#include <utility>
 
 namespace RM {
 
 #ifdef RM_HAS_MQTT
 namespace {
+constexpr int kCustomByteBlockMaxBytes = 300;
+constexpr int kCustomControlMaxBytes = 60;
+constexpr int kLegacyVideoPrefixBytes = 3;
+
 bool verboseVideoLogEnabled() {
   static const bool enabled = qEnvironmentVariableIsSet("RM_VERBOSE_VIDEO_LOG");
   return enabled;
@@ -295,45 +300,39 @@ quint16 NetworkManager::listeningPort() const {
 
 // --- 数据发送函数 ---
 
-/**
- * @brief 发送原始字节数据
- * @details 直接将 QByteArray 数据发送到指定的目标地址和端口。
- *          该方法适用于：
- *          - 已经序列化好的数据
- *          - 自定义格式的数据
- *          - 转发从其他来源接收的数据
- *
- * @param data    待发送的数据
- * @param address 目标 IP 地址
- * @param port    目标端口号
- */
+#ifdef RM_HAS_MQTT
+bool NetworkManager::sendCustomControl(const QByteArray &data) {
+  if (data.isEmpty() || data.size() > kCustomControlMaxBytes) {
+    qWarning() << "CustomControl: invalid data length" << data.size();
+    return false;
+  }
+  if (!isMqttConnected()) {
+    qWarning() << "CustomControl: broker not connected";
+    return false;
+  }
+
+  robomaster::CustomControl message;
+  message.set_data(data.constData(), static_cast<size_t>(data.size()));
+  const QByteArray payload = serializeMessage(message);
+  if (payload.isEmpty() ||
+      !m_mqttManager->publish(QStringLiteral("CustomControl"), payload, 1)) {
+    return false;
+  }
+  emit dataSent(payload);
+  return true;
+}
+#endif
+
 void NetworkManager::sendData(const QByteArray &data,
                               const QHostAddress &address, quint16 port) {
 #ifdef RM_HAS_MQTT
-  if (m_mqttManager && m_mqttManager->isConnected()) {
-    robomaster::CustomControl message;
-    message.set_data(data.constData(), static_cast<size_t>(data.size()));
-
-    const QByteArray payload = serializeMessage(message);
-    if (payload.isEmpty()) {
-      qWarning() << "NetworkManager: Failed to serialize CustomControl payload";
-      return;
-    }
-
-    m_mqttManager->publish(QStringLiteral("CustomControl"), payload, 1);
-    emit dataSent(payload);
-    return;
-  }
   Q_UNUSED(address);
   Q_UNUSED(port);
-  qWarning() << "NetworkManager: MQTT mode enabled but broker not connected, dropping raw payload";
-  return;
-#endif
-  // 调用 QUdpSocket 发送数据报
+  sendCustomControl(data);
+#else
   m_udpSocket->writeDatagram(data, address, port);
-
-  // 发送 dataSent 信号，用于调试追踪
   emit dataSent(data);
+#endif
 }
 
 /**
@@ -1404,63 +1403,41 @@ void NetworkManager::processMqttMessage(const QString &topic,
       m_gameData->updateTechCoreMotionStateSync(msg);
     }
   } else if (topic == "CustomByteBlock") {
-    // 简化处理：不做视频/非视频检测，始终将 payload 作为视频片段转发给解码链。
-    // 如果 payload 为 Protobuf 封装（CustomByteBlock），则使用其中的 data 字段；否则直接使用原始 payload。
     robomaster::CustomByteBlock msg;
-    QByteArray data;
+    if (!msg.ParseFromArray(payload.constData(), payload.size())) {
+      dumpMqttEvent(QStringLiteral("parse_failed"), topic, payload, m_gameData,
+                    QStringLiteral("CustomByteBlock payload is not valid protobuf"));
+      qWarning() << "CustomByteBlock: invalid protobuf";
+      return;
+    }
+    const auto &bytes = msg.data();
+    if (!msg.has_data() || bytes.empty()) {
+      qWarning() << "CustomByteBlock: missing or empty data";
+      return;
+    }
 
-    if (msg.ParseFromArray(payload.data(), payload.size())) {
-      data = QByteArray(msg.data().data(), static_cast<int>(msg.data().size()));
-      if (detailedVideoTrace) {
-        dumpMqttEvent(
-            QStringLiteral("parsed"), topic, payload, m_gameData,
-            QStringLiteral("CustomByteBlock wrapper_bytes=%1 data_bytes=%2")
-                .arg(payload.size())
-                .arg(data.size()),
-            QJsonObject{{QStringLiteral("wrapper_parsed"), true},
-                        {QStringLiteral("data_bytes"), data.size()},
-                        {QStringLiteral("data_prefix_hex"),
-                         QString::fromLatin1(data.left(24).toHex())}});
-        qDebug() << "[custombyte] NetworkManager: protobuf payload parsed, data size="
-                 << data.size();
-      }
-    } else {
+    // 仅兼容原图传的双层封装，剥头后直接送视频，禁止借此放宽队内包上限。
+    if (bytes.size() == kCustomByteBlockMaxBytes + kLegacyVideoPrefixBytes &&
+        bytes.compare(0, kLegacyVideoPrefixBytes, "\x0a\xac\x02") == 0) {
+      emit customVideoPayloadReceived(
+          QByteArray(bytes.data() + kLegacyVideoPrefixBytes, kCustomByteBlockMaxBytes));
+      return;
+    }
+    if (bytes.size() > kCustomByteBlockMaxBytes) {
+      qWarning() << "CustomByteBlock: oversized data" << bytes.size();
+      return;
+    }
+
+    const QByteArray data(bytes.data(), static_cast<int>(bytes.size()));
+    if (detailedVideoTrace) {
       dumpMqttEvent(
-          QStringLiteral("parse_failed"), topic, payload, m_gameData,
-          QStringLiteral("CustomByteBlock payload is not valid protobuf"));
-      qWarning() << "[custombyte] NetworkManager: payload is not valid protobuf";
-		  return;
+          QStringLiteral("parsed"), topic, payload, m_gameData,
+          QStringLiteral("CustomByteBlock wrapper_bytes=%1 data_bytes=%2")
+              .arg(payload.size()).arg(data.size()),
+          QJsonObject{{QStringLiteral("wrapper_parsed"), true},
+                      {QStringLiteral("data_bytes"), data.size()}});
     }
-
-    // 发送端对 300B 视频片段额外包装 3 字节前缀 (0x0a 0xac 0x02)
-    // 若接收到的 data 为 303B 且以该前缀开头，剥离前三字节后再交给解码链
-    const QByteArray wrapperPrefix("\x0a\xac\x02", 3);
-    if (data.size() == 303 && data.startsWith(wrapperPrefix)) {
-      data = data.mid(3);
-    }
-
-    if (!data.isEmpty()) {
-      if (detailedVideoTrace) {
-        const QByteArray prefix = data.left(8).toHex();
-        qDebug() << "[custombyte] NetworkManager: forwarding payload bytes="
-                 << data.size() << "prefix(hex)=" << prefix;
-        emit dataReceived(
-            QStringLiteral("[custombyte] MQTT RX forwarded bytes=%1 prefix=%2")
-                .arg(data.size())
-                .arg(QString::fromLatin1(prefix))
-                .toUtf8());
-      }
-      emit customVideoPayloadReceived(data);
-
-      // 同时尝试解析为 0x0301 机器人自定义状态数据 (28字节, 非H264视频)
-      // H264视频帧为300+字节，不会进入此分支
-      if (data.size() >= static_cast<int>(sizeof(RobotCustomStatus)) &&
-          data.size() <= 100) {
-        parseCustomByteBlock(data);
-      }
-    } else {
-      qWarning() << "[custombyte] NetworkManager: empty payload after unwrap";
-    }
+    routeCustomByteBlock(data);
     return;
   } else if (topic == "RobotPathPlanInfo") {
     robomaster::RobotPathPlanInfo msg;
@@ -1561,6 +1538,36 @@ void NetworkManager::processMqttMessage(const QString &topic,
 }
 
 // ==================== 自定义 UI 数据解析 (CustomByteBlock) ====================
+
+void NetworkManager::setCustomBlockClassifier(CustomBlockClassifier classifier) {
+  m_customBlockClassifier = std::move(classifier);
+}
+
+void NetworkManager::routeCustomByteBlock(const QByteArray &data) {
+  // 50 Hz 是下发频率。逐包分发，不因网络抖动丢弃间隔不足 20 ms 的包。
+  if (m_customBlockClassifier) {
+    switch (m_customBlockClassifier(data)) {
+    case CustomBlockRoute::Team:
+      emit customByteBlockReceived(data);
+      return;
+    case CustomBlockRoute::Video:
+      emit customVideoPayloadReceived(data);
+      return;
+    case CustomBlockRoute::LegacyStatus:
+      parseCustomByteBlock(data);
+      return;
+    case CustomBlockRoute::Reject:
+      return;
+    }
+  }
+
+  // 未约定队内格式时，保留旧版行为。H.264 任意分片不保证带起始码。
+  emit customVideoPayloadReceived(data);
+  if (data.size() >= static_cast<int>(sizeof(RobotCustomStatus)) &&
+      data.size() <= 100) {
+    parseCustomByteBlock(data);
+  }
+}
 
 void NetworkManager::parseCustomByteBlock(const QByteArray &data) {
     if (data.size() < sizeof(RobotCustomStatus)) {
