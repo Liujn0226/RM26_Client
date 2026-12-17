@@ -70,15 +70,6 @@ QByteArray serializeMessage(const MessageT &message) {
   return QByteArray(buffer.data(), static_cast<int>(buffer.size()));
 }
 
-bool shouldThrottleCommand(qint64 &lastSentMs, qint64 minIntervalMs) {
-  const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-  if (lastSentMs > 0 && (nowMs - lastSentMs) < minIntervalMs) {
-    return true;
-  }
-  lastSentMs = nowMs;
-  return false;
-}
-
 QString mqttTopicForMessage(const robomaster::RoboMasterMessage &message) {
   switch (message.payload_case()) {
   case robomaster::RoboMasterMessage::kMapClick:
@@ -339,10 +330,7 @@ void NetworkManager::sendData(const QByteArray &data,
   Q_UNUSED(port);
   sendCustomControl(data);
 #else
-  if (!checkControlGate(QStringLiteral("CustomControl")))
-    return;
-  m_udpSocket->writeDatagram(data, address, port);
-  emit dataSent(data);
+  writeControlDatagram(QStringLiteral("CustomControl"), data, address, port);
 #endif
 }
 
@@ -398,8 +386,6 @@ void NetworkManager::sendData(const robomaster::RoboMasterMessage &message,
   }
 #endif
 
-  if (!message.has_client_status() && !checkControlGate(QStringLiteral("RoboMasterMessage")))
-    return;
   // 序列化 Protobuf 消息为字节数组
   QByteArray packet = Protocol::serializePacket(message);
 
@@ -409,8 +395,14 @@ void NetworkManager::sendData(const robomaster::RoboMasterMessage &message,
     quint16 serverPort = ConfigManager::instance().getServerPort();
 
     // 发送到服务器
-    m_udpSocket->writeDatagram(packet, QHostAddress(serverIp), serverPort);
-    emit dataSent(packet);
+    if (message.has_client_status()) {
+      if (m_udpSocket->writeDatagram(packet, QHostAddress(serverIp), serverPort) == packet.size())
+        emit dataSent(packet);
+    } else {
+      const bool map = message.has_map_click() || message.has_map_marking();
+      writeControlDatagram(map ? QStringLiteral("MapMarking") : QStringLiteral("RoboMasterMessage"),
+                           packet, QHostAddress(serverIp), serverPort);
+    }
   } else {
     // 序列化失败警告
     qWarning() << "NetworkManager: Failed to serialize message for sending";
@@ -426,14 +418,14 @@ void NetworkManager::sendData(const robomaster::RoboMasterMessage &message,
  * @param y    标记点 Y 坐标
  * @param type 标记类型（攻击/防守/其他）
  */
-void NetworkManager::sendMapMarking(float x, float y, int type) {
+bool NetworkManager::sendMapMarking(float x, float y, int type) {
   if (!checkControlGate(QStringLiteral("MapMarking")))
-    return;
+    return false;
 #ifdef RM_HAS_MQTT
   if (m_mqttManager) {
     qWarning() << "NetworkManager: MapMarking is a legacy UDP-only message and"
                   " is not part of the official MQTT custom client protocol";
-    return;
+    return false;
   }
 #endif
 
@@ -451,11 +443,12 @@ void NetworkManager::sendMapMarking(float x, float y, int type) {
   if (!packet.isEmpty()) {
     QString serverIp = ConfigManager::instance().getServerIP();
     quint16 serverPort = ConfigManager::instance().getServerPort();
-    m_udpSocket->writeDatagram(packet, QHostAddress(serverIp), serverPort);
-    emit dataSent(packet);
+    return writeControlDatagram(QStringLiteral("MapMarking"), packet,
+                                QHostAddress(serverIp), serverPort);
   } else {
     qWarning() << "NetworkManager: Failed to serialize map marking message";
   }
+  return false;
 }
 
 /**
@@ -490,8 +483,8 @@ void NetworkManager::sendRobotCommand(int cmdType, int targetId) {
   if (!packet.isEmpty()) {
     QString serverIp = ConfigManager::instance().getServerIP();
     quint16 serverPort = ConfigManager::instance().getServerPort();
-    m_udpSocket->writeDatagram(packet, QHostAddress(serverIp), serverPort);
-    emit dataSent(packet);
+    writeControlDatagram(QStringLiteral("RobotCommand"), packet,
+                         QHostAddress(serverIp), serverPort);
   } else {
     qWarning() << "NetworkManager: Failed to serialize robot command message";
   }
@@ -623,6 +616,30 @@ bool NetworkManager::checkControlGate(const QString &topic) {
   return gate == ControlGate::Open || rejectControl(topic, gateReason(gate));
 }
 
+int NetworkManager::controlWaitMs(const QString &topic) const {
+  return m_rateLimiter.waitMs(topic, m_gameData && m_gameData->isMapCommander(),
+                              ControlRateLimiter::Clock::now());
+}
+
+bool NetworkManager::checkControlRate(const QString &topic) {
+  const int wait = controlWaitMs(topic);
+  if (wait == 0)
+    return true;
+  emit controlRateLimited(topic, wait);
+  return rejectControl(topic, QStringLiteral("RATE_LIMIT"));
+}
+
+bool NetworkManager::writeControlDatagram(const QString &topic, const QByteArray &data,
+                                          const QHostAddress &address, quint16 port) {
+  if (!checkControlGate(topic) || !checkControlRate(topic))
+    return false;
+  if (m_udpSocket->writeDatagram(data, address, port) != data.size())
+    return rejectControl(topic, QStringLiteral("PUBLISH_FAILED"));
+  m_rateLimiter.recordPublished(topic, ControlRateLimiter::Clock::now());
+  emit dataSent(data);
+  return true;
+}
+
 #ifdef RM_HAS_MQTT
 bool NetworkManager::publishControl(const QString &topic, const QByteArray &payload) {
   // 所有控制上行只在这里调用 MQTT。先拒发，再限频，不排队、不补发。
@@ -630,13 +647,13 @@ bool NetworkManager::publishControl(const QString &topic, const QByteArray &payl
     return false;
   if (!isMqttConnected())
     return rejectControl(topic, QStringLiteral("DISCONNECTED"));
-  if ((topic == "CommonCommand" && shouldThrottleCommand(m_lastCommonCommandSentMs, 100)) ||
-      (topic == "AssemblyCommand" && shouldThrottleCommand(m_lastAssemblyCommandSentMs, 100)) ||
-      (topic == "MapClickInfoNotify" && shouldThrottleCommand(m_lastMapClickInfoSentMs, 500)))
-    return rejectControl(topic, QStringLiteral("RATE_LIMIT"));
+  if (!checkControlRate(topic))
+    return false;
   const bool keyboard = topic == "KeyboardMouseControl";
-  if (!m_mqttManager->publish(topic, payload, keyboard ? 0 : 1, keyboard ? 0 : 1000))
+  // 保持原 QoS，成功表示交给 MQTT 库。主线程不等待 PUBACK，避免阻塞其他输入。
+  if (!m_mqttManager->publish(topic, payload, keyboard ? 0 : 1, 0))
     return rejectControl(topic, QStringLiteral("PUBLISH_FAILED"));
+  m_rateLimiter.recordPublished(topic, ControlRateLimiter::Clock::now());
   return true;
 }
 #endif
@@ -678,10 +695,7 @@ void NetworkManager::setKeyboardMouseInputActive(bool active) {
 }
 
 int NetworkManager::keyboardMouseWaitMs() const {
-  if (!m_keyboardMouseLastPublish.isValid())
-    return 0;
-  const auto elapsed = m_keyboardMouseLastPublish.nsecsElapsed() / 1000000;
-  return elapsed >= KeyboardMouseIntervalMs ? 0 : KeyboardMouseIntervalMs - int(elapsed);
+  return controlWaitMs(QStringLiteral("KeyboardMouseControl"));
 }
 
 void NetworkManager::releaseKeyboardMouse() {
@@ -755,7 +769,6 @@ bool NetworkManager::publishKeyboardMouse(
     const bool published =
         publishControl(QStringLiteral("KeyboardMouseControl"), payload);
     if (published) {
-      m_keyboardMouseLastPublish.start();
       m_keyboardMouseReleaseTimer.stop();
       m_keyboardMouseNeedsRelease = leftButtonDown || rightButtonDown ||
                                     midButtonDown || keyboardValue != 0;

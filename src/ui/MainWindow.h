@@ -425,7 +425,6 @@ private:
   QWidget *m_miniMapLegendAttackRow = nullptr;
   QWidget *m_miniMapLegendWarningRow = nullptr;
   QWidget *m_miniMapLegendDefenseRow = nullptr;
-  qint64 m_miniMapMarkCooldownUntilMs = 0;
   QWidget *m_rightBottomContainer = nullptr; // 右下角小地图容器
 
 

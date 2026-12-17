@@ -335,6 +335,7 @@ set(HEADERS
     src/simulator/ProtocolSimulator.h
     src/network/Protocol.h
     src/network/NetworkManager.h
+    src/network/ControlRateLimiter.h
     src/network/CRC.h
     src/network/MqttManager.h
     src/network/MqttLogger.h

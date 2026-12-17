@@ -53,6 +53,14 @@ bool ConfigManager::loadConfig(const QString &configPath) {
     return false;
   }
 
+  const auto keyboard = newConfig.value("input").toObject().value("keyboard_mouse_enabled");
+  if (!keyboard.isUndefined() && !keyboard.isBool()) {
+    qWarning() << "配置验证失败: input.keyboard_mouse_enabled 必须是布尔值";
+    return false;
+  }
+  if (keyboard.toBool())
+    qInfo() << "忽略配置中的键鼠自动开启请求，启动后需手动确认接管";
+
   m_config = newConfig;
   qDebug() << "配置文件加载成功";
 

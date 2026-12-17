@@ -9,6 +9,7 @@
  */
 
 #include "GameData.h"
+#include "TimedEventRules.h"
 #include "robomaster.pb.h"
 #include "GameConstants.h"
 #include <QColor>
@@ -4742,6 +4743,11 @@ void GameData::addRobotMessage(const QString &message) {
 
 //QML 通过属性绑定访问 gameData.myRobot
 QVariantMap GameData::getMyRobot() const { return getRobotInfo(m_currentRobotId); }
+
+bool GameData::isMapCommander() const {
+  // 沿用本项目 R6/B6 的云台手（指挥手）身份约定，不能用地图目标 ID 判断。
+  return RM::isGunnerOperator(getMyRobotId());
+}
 
 int GameData::getMyRobotId() const { return m_currentRobotId; }
 

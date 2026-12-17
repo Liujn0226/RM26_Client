@@ -155,6 +155,9 @@ void MqttManager::beginConnect() {
       }
       if (rc == MQTTCLIENT_SUCCESS && !session->cancelled) {
         MQTTClient_connectOptions options = MQTTClient_connectOptions_initializer;
+        // 允许前一条 QoS 1 等待确认时发送下一条，避免键鼠被其他通道阻塞。
+        options.reliable = 0;
+        options.maxInflightMessages = 10;
         options.keepAliveInterval = 20;
         options.cleansession = 1;
         options.connectTimeout = 1;

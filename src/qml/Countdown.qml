@@ -14,6 +14,8 @@ Item {
 		// === 数据绑定 ===
 		// qmllint disable unqualified
 		readonly property var gameDataContext: typeof gameData !== "undefined" ? gameData : null
+		readonly property bool locked: typeof network !== "undefined" && network
+                                        ? network.countdownLocked : isCountdownPhase
 		// qmllint enable unqualified
 		property string gamePhase: root.gameDataContext ? root.gameDataContext.gamePhase : "未开始"
 		property bool isCountdownPhase: gamePhase === "倒计时"
@@ -24,12 +26,24 @@ Item {
 	visible: isCountdownPhase && displayCountdown >= 0
 	z: 150
 
+    Text {
+        anchors.centerIn: parent
+        anchors.verticalCenterOffset: root.displayCountdown > 0 ? 178 * root.uiScale : 0
+        visible: root.locked
+        text: root.displayCountdown === 0 ? "等待比赛开始 · 控制闭锁" : "控制闭锁"
+        color: "#ffbc54"
+        style: Text.Outline
+        styleColor: "#241808"
+        font.pixelSize: Math.round(28 * root.uiScale)
+        font.bold: true
+    }
+
 	// 屏幕中心倒计时图片
 	Image {
 		id: numberWrapper
 		anchors.horizontalCenter: root.horizontalCenter
 		anchors.verticalCenter: root.verticalCenter
-			source: root.displayCountdown > 0 ? "qrc:/images/gamephase/" + "freeze_" + root.displayCountdown + ".png" : (root.displayCountdown === 0 ? "qrc:/images/gamephase/freeze_start.png" : "")
+			source: root.displayCountdown > 0 ? "qrc:/images/gamephase/" + "freeze_" + root.displayCountdown + ".png" : ""
 			fillMode: Image.PreserveAspectFit
 			width: root.displayCountdown > 0 ? 288 : 509
 			height: root.displayCountdown > 0 ? 310 : 112

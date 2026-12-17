@@ -169,6 +169,7 @@ private slots:
     QVERIFY(!network.sendCustomControl(QByteArray(60, 'x')));
     QCOMPARE(denied.count(), 1);
     QCOMPARE(denied.first().at(1).toString(), "DISCONNECTED");
+    QCOMPARE(network.controlWaitMs("CustomControl"), 0);
     QCOMPARE(sent.count(), 0);
   }
 
@@ -231,6 +232,179 @@ private slots:
     QCOMPARE(network.controlGate(), Network::ControlGate::Open);
   }
 
+  void testControlRateBoundaries() {
+    using namespace std::chrono_literals;
+    RM::ControlRateLimiter rate;
+    const RM::ControlRateLimiter::Time t{};
+    QCOMPARE(rate.waitMs("CommonCommand", false, t), 0);
+    rate.recordPublished("CommonCommand", t);
+    for (const auto topic : {"CommonCommand", "AssemblyCommand", "DartCommand",
+                             "RobotPerformanceSelectionCommand", "RuneActivateCommand",
+                             "SentryCtrlCommand", "MapClickInfoNotify", "MapClickCmd"}) {
+      QCOMPARE(rate.waitMs(topic, false, t + 99ms), 1);
+      QCOMPARE(rate.waitMs(topic, false, t + 100ms - 1ns), 1);
+      QCOMPARE(rate.waitMs(topic, false, t + 100ms), 0);
+    }
+    for (const auto topic : {"KeyboardMouseControl", "CustomControl"}) {
+      QCOMPARE(rate.waitMs(topic, false, t), 0);
+      rate.recordPublished(topic, t);
+      QCOMPARE(rate.waitMs(topic, false, t + 13ms), 1);
+      QCOMPARE(rate.waitMs(topic, false, t + 14ms), 0);
+    }
+    const auto map = t + 100ms;
+    rate.recordPublished("MapClickInfoNotify", map);
+    QCOMPARE(rate.waitMs("DartCommand", false, map + 99ms), 1);
+    QCOMPARE(rate.waitMs("MapClickCmd", true, map + 499ms), 1);
+    QCOMPARE(rate.waitMs("MapClickCmd", true, map + 500ms), 0);
+    QCOMPARE(rate.waitMs("MapClickInfoNotify", false, map + 2999ms), 1);
+    QCOMPARE(rate.waitMs("MapClickInfoNotify", false, map + 3000ms), 0);
+    rate.recordPublished("DartCommand", map + 2950ms);
+    QCOMPARE(rate.waitMs("MapMarking", false, map + 3000ms), 50);
+    GameData game;
+    for (const int id : {0, 1, 3, 6, 7, 103, 106, 107}) {
+      game.setMyRobotId(id);
+      QCOMPARE(game.isMapCommander(), id == 6 || id == 106);
+    }
+  }
+
+  void testCommandRateOnLocalBroker() {
+    const int port = qEnvironmentVariableIntValue("RM_TEST_MQTT_PORT");
+    if (!port) QSKIP("Set RM_TEST_MQTT_PORT to an isolated local test broker");
+    const auto uri = QStringLiteral("tcp://127.0.0.1:%1").arg(port);
+    const QStringList commands = {"CommonCommand", "DartCommand", "AssemblyCommand",
+                                  "RobotPerformanceSelectionCommand", "RuneActivateCommand"};
+    const auto topics = commands + QStringList{"MapClickInfoNotify", "CustomControl",
+                                               "KeyboardMouseControl"};
+    GameData game;
+    Network network(&game);
+    MqttManager peer;
+    QSignalSpy received(&peer, &MqttManager::messageObserved);
+    QSignalSpy sent(&network, &Network::dataSent);
+    QSignalSpy denied(&network, &Network::controlRejected);
+    QSignalSpy limited(&network, &Network::controlRateLimited);
+    peer.connectToBrokerAsync(uri, "rate-observer", topics);
+    network.startMqtt(uri, "rate-client");
+    QTRY_VERIFY(peer.isConnected() && network.isMqttConnected());
+    auto refresh = [&]() {
+      robomaster::GameStatus msg;
+      msg.set_current_stage(4);
+      game.updateGameStatus(msg);
+    };
+    refresh();
+    game.setMyRobotId(6);
+    QVERIFY(network.sendMapClickInfo(3, 1, 2));
+    QVERIFY(!network.sendMapClickInfo(7, 1, 2));
+    QVERIFY(!network.sendKeyboardMouseControl(1, 0, 0, false, false, false, 0));
+    network.setKeyboardMouseEnabled(true);
+    network.setKeyboardMouseInputActive(true);
+    QVERIFY(network.sendCustomControl("a"));
+    network.sendData("b", QHostAddress::LocalHost, 0);
+    QVERIFY(network.sendKeyboardMouseControl(1, 0, 0, false, false, false, 0));
+    QCOMPARE(sent.count(), 3);
+    QTest::qWait(540);
+    game.setMyRobotId(106);
+    QVERIFY(network.sendMapClickInfo(3, 1, 2));
+    game.setMyRobotId(3);
+    robomaster::RoboMasterMessage envelope;
+    envelope.mutable_map_click()->set_mode(1);
+    network.sendData(envelope, QHostAddress::LocalHost, 0);
+    QVERIFY(limited.last().last().toInt() > 500);
+
+    // 每轮集中触发五种不同指令，轮换首条，检查跨 topic 共享额度。
+    for (int i = 0; i < 20; ++i) {
+      QTest::qWait(115);
+      refresh();
+      const auto before = sent.size();
+      for (int j = 0; j < 5; ++j) {
+        switch ((i + j) % 5) {
+        case 0: network.sendCommonCommand(3, 1); break;
+        case 1: network.sendDartCommand(1, true, false); break;
+        case 2: network.sendAssemblyCommand(1, 1); break;
+        case 3: network.sendRobotPerformanceSelection(1, 1, 0); break;
+        case 4: network.sendRuneActivate(1); break;
+        }
+      }
+      QCOMPARE(sent.size(), before + 1);
+    }
+    QTest::qWait(130);
+    refresh();
+    if (network.controlWaitMs("MapClickInfoNotify") > 0)
+      QVERIFY(!network.sendMapClickInfo(6, 1, 2));
+    QTest::qWait(network.controlWaitMs("MapClickInfoNotify") + 30);
+    refresh();
+    QVERIFY(network.sendMapClickInfo(6, 1, 2));
+    QVERIFY(!network.sendMapClickInfo(6, 1, 2));
+    QTest::qWait(240); // 过了普通指令间隔，之前被拒的消息仍不应补发。
+    QCOMPARE(sent.count(), 25);
+    QTRY_COMPARE(received.size(), sent.size());
+    QCOMPARE(denied.size(), limited.size());
+    QVERIFY(denied.size() >= 84);
+    for (const auto &entry : denied)
+      QCOMPARE(entry.last().toString(), "RATE_LIMIT");
+
+    QList<qint64> times, maps;
+    int peak = 0;
+    qint64 shortest = 10000;
+    for (const auto &entry : received) {
+      const auto topic = entry.first().toString();
+      if (topic == "KeyboardMouseControl" || topic == "CustomControl")
+        continue;
+      const auto ms = entry.at(3).toLongLong();
+      if (topic == "MapClickInfoNotify")
+        maps.append(ms);
+      else {
+        QVERIFY(times.size() >= 2);
+        QCOMPARE(topic, commands.at((times.size() - 2) % 5));
+      }
+      if (!times.isEmpty())
+        shortest = qMin(shortest, ms - times.last());
+      times.append(ms);
+      int count = 0;
+      for (const auto previous : times)
+        if (ms - previous < 1000) ++count;
+      peak = qMax(peak, count);
+    }
+    QCOMPARE(times.size(), 23);
+    QCOMPARE(maps.size(), 3);
+    qInfo() << "RATE_RESULT commands" << times.size() << "peak_1s" << peak
+            << "min_ms" << shortest << "map_ms" << maps[1] - maps[0]
+            << maps[2] - maps[1] << "rejected" << denied.size();
+    QVERIFY(peak <= 10);
+    QVERIFY(maps[1] - maps[0] >= 500);
+    QVERIFY(maps[2] - maps[1] >= 3000);
+
+    // 两个高频通道同时运行，每轮发两次，第二次应被限频。
+    received.clear();
+    for (int i = 0; i < 85; ++i) {
+      QTest::qWait(18);
+      refresh();
+      QVERIFY(network.sendCustomControl("first"));
+      QVERIFY(!network.sendCustomControl("second"));
+      QVERIFY(network.sendKeyboardMouseControl(1, 0, 0, false, false, false, 0));
+      QVERIFY(!network.sendKeyboardMouseControl(2, 0, 0, false, false, false, 0));
+    }
+    QTRY_COMPARE(received.size(), 170);
+    for (const auto topic : {"CustomControl", "KeyboardMouseControl"}) {
+      QList<qint64> stamps;
+      int maxCount = 0;
+      for (const auto &entry : received) {
+        if (entry.first().toString() != topic)
+          continue;
+        const auto ms = entry.at(3).toLongLong();
+        stamps.append(ms);
+        int count = 0;
+        for (const auto previous : stamps)
+          if (ms - previous < 1000) ++count;
+        maxCount = qMax(maxCount, count);
+      }
+      QCOMPARE(stamps.size(), 85);
+      QVERIFY(maxCount <= 75);
+      qInfo() << "RATE_INPUT" << topic << "peak_1s" << maxCount;
+    }
+    network.stopMqtt();
+    peer.disconnect();
+  }
+
   void testControlGateOnLocalBroker() {
     const int port = qEnvironmentVariableIntValue("RM_TEST_MQTT_PORT");
     if (!port) QSKIP("Set RM_TEST_MQTT_PORT to an isolated local test broker");
@@ -254,12 +428,17 @@ private slots:
     };
     network.setKeyboardMouseEnabled(true);
     network.setKeyboardMouseInputActive(true);
-    auto attempt = [&]() {
+    auto attempt = [&](bool paced = false) {
       network.sendCommonCommand(3, 1);
+      if (paced) QTest::qWait(110);
       network.sendDartCommand(1, true, false);
+      if (paced) QTest::qWait(110);
       network.sendMapClickInfo(3, 1, 2);
+      if (paced) QTest::qWait(110);
       network.sendAssemblyCommand(1, 1);
+      if (paced) QTest::qWait(110);
       network.sendRobotPerformanceSelection(1, 1, 0);
+      if (paced) QTest::qWait(110);
       network.sendRuneActivate(1);
       network.sendCustomControl("test");
       network.sendKeyboardMouseControl(0, 0, 0, false, false, false, 1);
@@ -273,7 +452,11 @@ private slots:
     QTest::qWait(200);
     QCOMPARE(received.count(), 0);
     QCOMPARE(sent.count(), 0);
-    attempt();
+    QTimer heartbeat;
+    connect(&heartbeat, &QTimer::timeout, this, [&]() { stage(4); });
+    heartbeat.start(400);
+    attempt(true);
+    heartbeat.stop();
     QTRY_COMPARE(received.size(), topics.size());
     QCOMPARE(sent.size(), topics.size());
     for (int i = 0; i < topics.size(); ++i)
@@ -315,6 +498,7 @@ private slots:
     QVERIFY(network.sendCustomControl(control));
     QVERIFY(!network.sendCustomControl(control + 'x'));
     network.sendData(control + 'x', QHostAddress::LocalHost, 0);
+    QTest::qWait(20);
     network.sendData("A", QHostAddress::LocalHost, 0);
     QTRY_COMPARE(received.count(), 2);
     QCOMPARE(sent.count(), 2);

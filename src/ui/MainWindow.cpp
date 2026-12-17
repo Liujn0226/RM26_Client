@@ -583,6 +583,16 @@ MainWindow::MainWindow(QWidget *parent, bool startBackgroundServices)
   m_keyboardMouseBadge->setAttribute(Qt::WA_TransparentForMouseEvents);
   m_keyboardMouseBadge->setAlignment(Qt::AlignCenter);
   m_keyboardMouseBadge->setFixedSize(128, 28);
+  connect(m_networkManager, &NetworkManager::controlRateLimited, this,
+          [this](const QString &topic, int waitMs) {
+            if (!m_battleMessage || topic == "KeyboardMouseControl" || topic == "CustomControl")
+              return;
+            const auto label = RM::ControlRateLimiter::isMap(topic)
+                                   ? QStringLiteral("地图标记") : QStringLiteral("赛事指令");
+            m_battleMessage->showMessage(
+                QStringLiteral("%1发送过快，未发送，请 %2 秒后重试")
+                    .arg(label).arg(((waitMs + 99) / 100) / 10.0, 0, 'f', 1));
+          });
   connect(m_networkManager, &NetworkManager::controlGateChanged, this, [this]() {
     if (!m_networkManager->keyboardMouseLocked())
       return;
@@ -4390,17 +4400,6 @@ void MainWindow::handleMiniMapClick(qreal x, qreal y) {
     return;
   }
 
-  const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-  if (nowMs < m_miniMapMarkCooldownUntilMs) {
-    if (m_battleMessage) {
-      const qreal remainSec =
-          qMax<qint64>(0, m_miniMapMarkCooldownUntilMs - nowMs) / 1000.0;
-      m_battleMessage->showMessage(
-          QStringLiteral("上一条标记未消失，请 %.1f 秒后再试").arg(remainSec, 0, 'f', 1));
-    }
-    return;
-  }
-
   const qreal normX = std::clamp(x, 0.0, 1.0);
   const qreal normY = std::clamp(y, 0.0, 1.0);
 
@@ -4420,16 +4419,14 @@ void MainWindow::handleMiniMapClick(qreal x, qreal y) {
           m_pendingMiniMapMarkType, 0, 0, canBroadcastMiniMapCommand()))
     return;
 #else
-  if (!m_networkManager->checkControlGate(QStringLiteral("MapMarking")))
+  if (!m_networkManager->sendMapMarking(static_cast<float>(normX),
+                                        static_cast<float>(normY), m_pendingMiniMapMarkType))
     return;
-  m_networkManager->sendMapMarking(static_cast<float>(normX),
-                                   static_cast<float>(normY), m_pendingMiniMapMarkType);
 #endif
   for (auto *map : m_miniMaps) {
     miniMapAddCommandMarker(map, normX, normY, m_pendingMiniMapMarkType,
                             m_pendingMiniMapCommandLabel);
   }
-  m_miniMapMarkCooldownUntilMs = nowMs + 1500;
 
   if (m_battleMessage) {
     const QString scope =

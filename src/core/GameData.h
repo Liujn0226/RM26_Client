@@ -1248,6 +1248,7 @@ public slots:
   // --- QML 数据访问 ---
   Q_INVOKABLE QVariantMap getMyRobot() const;
   Q_INVOKABLE int getMyRobotId() const;
+  bool isMapCommander() const;
   QVariantMap getLastRespawnStatus() const { return m_lastRespawnStatus; }
   QVariantMap robotRespawnStatus() const;
   void setMyRobotId(int id) { setCurrentRobotId(static_cast<quint8>(id)); } // 兼容旧调用

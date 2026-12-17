@@ -31,7 +31,7 @@
 // --- 头文件包含 ---
 #include "../core/GameData.h" // 比赛数据中心，用于存储解析后的比赛状态
 #include "Protocol.h"         // 协议处理类，提供 Protobuf 序列化/反序列化
-#include <QElapsedTimer>
+#include "ControlRateLimiter.h"
 #include <QTimer>
 #include <QHostAddress>       // Qt 网络地址类
 #include <QObject>            // Qt 基础对象类
@@ -61,6 +61,7 @@ namespace RM {
  */
 class NetworkManager : public QObject {
   Q_OBJECT
+  Q_PROPERTY(bool countdownLocked READ countdownLocked NOTIFY controlGateChanged)
 
 public:
   // --- 构造与析构 ---
@@ -83,10 +84,12 @@ public:
    */
   ~NetworkManager();
 
-  static constexpr int KeyboardMouseIntervalMs = 14;
+  static constexpr int KeyboardMouseIntervalMs = ControlRateLimiter::InputIntervalMs;
   bool isKeyboardMouseEnabled() const { return m_keyboardMouseEnabled; }
   enum class ControlGate { AwaitingStage, Countdown, Stale, Open };
   ControlGate controlGate() const;
+  bool countdownLocked() const { return controlGate() == ControlGate::Countdown; }
+  int controlWaitMs(const QString &topic) const;
   // 仅用于延迟操作入队前检查。发布时仍须再次检查。
   bool checkControlGate(const QString &topic);
   bool keyboardMouseLocked() const { return controlGate() != ControlGate::Open; }
@@ -244,7 +247,7 @@ public:
    * @param y    标记点 Y 坐标 (地图坐标系)
    * @param type 标记类型（如攻击点、防守点等）
    */
-  void sendMapMarking(float x, float y, int type);
+  bool sendMapMarking(float x, float y, int type);
 
   /**
    * @brief 发送地图点击指令
@@ -320,6 +323,7 @@ public:
 
 signals:
   void controlGateChanged();
+  void controlRateLimited(const QString &topic, int waitMs);
   void controlRejected(const QString &topic, const QString &reason);
   void keyboardMouseStateChanged();
   // --- 信号定义 ---
@@ -408,7 +412,10 @@ private:
   bool m_keyboardMouseEnabled = false;
   bool m_keyboardMouseInputActive = false;
   bool m_keyboardMouseNeedsRelease = false;
-  QElapsedTimer m_keyboardMouseLastPublish;
+  ControlRateLimiter m_rateLimiter;
+  bool checkControlRate(const QString &topic);
+  bool writeControlDatagram(const QString &topic, const QByteArray &data,
+                            const QHostAddress &address, quint16 port);
   QTimer m_keyboardMouseReleaseTimer;
   void discardKeyboardMouseState();
   int keyboardMouseWaitMs() const;
@@ -448,9 +455,6 @@ private:
   MqttManager *m_mqttManager = nullptr; ///< MQTT 客户端管理器
 #endif
 
-  qint64 m_lastCommonCommandSentMs = 0;  ///< CommonCommand 最近发送时间戳（ms）
-  qint64 m_lastAssemblyCommandSentMs = 0; ///< AssemblyCommand 最近发送时间戳（ms）
-  qint64 m_lastMapClickInfoSentMs = 0; ///< MapClickInfoNotify 最近发送时间戳（ms）
   qint64 m_lastKeyboardMouseControlAttemptMs = 0; ///< KeyboardMouseControl 最近尝试发送时间戳（ms）
   qint64 m_lastKeyboardMouseControlSentMs = 0; ///< KeyboardMouseControl 最近成功发布排队时间戳（ms）
   qint64 m_lastKeyboardMouseControlDropLogMs = 0; ///< KeyboardMouseControl 最近丢弃日志时间戳（ms）

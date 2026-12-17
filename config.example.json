@@ -22,6 +22,7 @@
         "status_disconnected": "未连接"
     },
     "input": {
+        "_comment": "启动时键鼠始终只读，需在设置中手动确认开启。",
         "keyboard_mouse_enabled": false
     },
     "render": {
