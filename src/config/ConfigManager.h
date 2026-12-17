@@ -38,7 +38,6 @@ public:
   bool loadConfig(const QString &configPath = "config.json");
   QString loadedConfigPath() const { return m_currentConfigPath; }
 
-  bool isKeyboardMouseEnabled() const;
   QString getRenderBackend(bool *fromConfig = nullptr) const;
   static bool isValidRenderBackend(const QString &backend);
 

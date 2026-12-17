@@ -7,6 +7,10 @@
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QImage>
+#include <QLabel>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QScopeGuard>
 #include <QProcess>
 #include <QTcpServer>
 #include <QKeyEvent>
@@ -213,6 +217,232 @@ private slots:
       checkRobot(1, "enemyRobots", state);
       checkRobot(101, "allyRobots", (state + 1) % 3);
     }
+  }
+
+  void testKeyboardMouseConfirmation() {
+    RM::MainWindow window(nullptr, false);
+    auto *network = window.findChild<RM::NetworkManager *>();
+    auto *settings = findPanel(window, QStringLiteral("SettingsPanel.qml"));
+    QVERIFY(network && settings && settings->rootObject());
+    auto *toggle = settings->rootObject()->findChild<QQuickItem *>("keyboardMouseToggle");
+    QVERIFY(toggle);
+    QVERIFY(!network->isKeyboardMouseEnabled());
+    window.resize(1600, 900);
+    window.show();
+    window.toggleSettingsPanel();
+    QTRY_VERIFY(settings->isVisible());
+    const auto dir = qEnvironmentVariable("RM_TEST_INPUT_SCREENSHOTS");
+    if (!dir.isEmpty())
+      settings->grab().save(dir + "/settings.png");
+    const auto click = [&]() {
+      QTest::mouseClick(settings, Qt::LeftButton, Qt::NoModifier,
+                        toggle->mapToScene(toggle->boundingRect().center()).toPoint());
+    };
+    for (const auto action : {"取消", "关闭窗口", "确认开启"}) {
+      bool shown = false;
+      QTimer::singleShot(50, &window, [&]() {
+        auto *dialog = window.findChild<QMessageBox *>();
+        if (!dialog)
+          return;
+        if (!dir.isEmpty())
+          dialog->grab().save(dir + "/confirmation.png");
+        shown = dialog->text().contains(QStringLiteral("互斥")) &&
+                dialog->defaultButton()->text() == QStringLiteral("取消");
+        for (auto *button : dialog->buttons()) {
+          if (button->text() == QString::fromUtf8(action)) {
+            button->click();
+            return;
+          }
+        }
+        dialog->close();
+      });
+      click();
+      QVERIFY(shown);
+      QCOMPARE(network->isKeyboardMouseEnabled(), QString::fromUtf8(action) == "确认开启");
+    }
+    click();
+    QVERIFY(!network->isKeyboardMouseEnabled());
+    QVERIFY(!settings->rootObject()->property("keyboardMouseEnabled").toBool());
+  }
+
+  void testKeyboardMouseBrokerAndHud() {
+    const QString exe = qEnvironmentVariable("RM_TEST_MOSQUITTO_EXE");
+    if (exe.isEmpty())
+      QSKIP("Set RM_TEST_MOSQUITTO_EXE for keyboard/mouse loopback checks");
+    QTcpServer probe;
+    QVERIFY(probe.listen(QHostAddress::LocalHost, 0));
+    const auto port = QByteArray::number(probe.serverPort());
+    probe.close();
+    const auto oldHost = qgetenv("RM_MQTT_BROKER");
+    const auto oldPort = qgetenv("RM_MQTT_PORT");
+    const auto restore = qScopeGuard([&]() {
+      if (oldHost.isNull())
+        qunsetenv("RM_MQTT_BROKER");
+      else
+        qputenv("RM_MQTT_BROKER", oldHost);
+      if (oldPort.isNull())
+        qunsetenv("RM_MQTT_PORT");
+      else
+        qputenv("RM_MQTT_PORT", oldPort);
+    });
+    qputenv("RM_MQTT_BROKER", "127.0.0.1");
+    qputenv("RM_MQTT_PORT", port);
+    QProcess broker;
+    broker.start(exe, {"-p", QString::fromLatin1(port)});
+    QVERIFY(broker.waitForStarted());
+    const auto stop = qScopeGuard([&]() { broker.kill(); broker.waitForFinished(); });
+    const auto uri = QStringLiteral("tcp://127.0.0.1:") + QString::fromLatin1(port);
+    MqttManager observer;
+    QSignalSpy frames(&observer, &MqttManager::messageReceived);
+    QSignalSpy times(&observer, &MqttManager::messageObserved);
+    observer.connectToBrokerAsync(uri, "input-observer", {"KeyboardMouseControl"});
+    QTRY_VERIFY(observer.isConnected());
+
+    RM::MainWindow window(nullptr, false);
+    auto *network = window.findChild<RM::NetworkManager *>();
+    auto *badge = window.findChild<QLabel *>("keyboardMouseBadge");
+    QVERIFY(network && badge);
+    QCOMPARE(badge->text(), "网络断开");
+    QVERIFY(!network->isKeyboardMouseEnabled());
+    window.resize(1600, 900);
+    window.show();
+    window.activateWindow();
+    QTRY_VERIFY(window.isActiveWindow());
+    QVERIFY(QMetaObject::invokeMethod(&window, "onSettingsLoginRequested",
+                                     Q_ARG(QString, QStringLiteral("R3 - Standard"))));
+    auto stage = [&](int value) {
+      robomaster::GameStatus status;
+      if (value >= 0)
+        status.set_current_stage(value);
+      status.set_stage_countdown_sec(0);
+      QVERIFY(observer.publish("GameStatus", QByteArray::fromStdString(status.SerializeAsString()), 0));
+    };
+    const auto dir = qEnvironmentVariable("RM_TEST_INPUT_SCREENSHOTS");
+    stage(4);
+    QTRY_COMPARE(badge->text(), "键鼠只读");
+    if (!dir.isEmpty())
+      window.grab().save(dir + "/tactical.png");
+    QTest::keyClick(&window, Qt::Key_T, Qt::ControlModifier);
+    if (!dir.isEmpty()) {
+      window.toggleSettingsPanel();
+      QTest::qWait(40);
+      window.grab().save(dir + "/readonly.png");
+      window.toggleSettingsPanel();
+    }
+    QTest::keyPress(&window, Qt::Key_W);
+    QTest::mouseMove(&window, QPoint(100, 100));
+    QTest::mouseMove(&window, QPoint(120, 120));
+    QTest::qWait(80);
+    QTest::keyRelease(&window, Qt::Key_W);
+    QCOMPARE(frames.size(), 0);
+    network->setKeyboardMouseEnabled(true);
+    QTRY_COMPARE(badge->text(), "键鼠已接管");
+    if (!dir.isEmpty())
+      window.grab().save(dir + "/operation.png");
+    QTest::keyPress(&window, Qt::Key_W);
+    QTRY_VERIFY(frames.size() >= 3);
+    robomaster::KeyboardMouseControl first;
+    QVERIFY(first.ParseFromString(frames.first().at(1).toByteArray().toStdString()));
+    QCOMPARE(first.keyboard_value(), 1u);
+    QEvent deactivate(QEvent::WindowDeactivate);
+    QApplication::sendEvent(&window, &deactivate);
+    QTest::qWait(100);
+    auto checkRelease = [&]() {
+      QVERIFY(!frames.isEmpty());
+      robomaster::KeyboardMouseControl msg;
+      QVERIFY(msg.ParseFromString(frames.last().at(1).toByteArray().toStdString()));
+      QCOMPARE(msg.keyboard_value(), 0u);
+      QVERIFY(!msg.left_button_down() && !msg.right_button_down() && !msg.mid_button_down());
+      QVERIFY(!msg.mouse_x() && !msg.mouse_y() && !msg.mouse_z());
+    };
+    checkRelease();
+    auto count = frames.size();
+    QEvent activate(QEvent::WindowActivate);
+    QApplication::sendEvent(&window, &activate);
+    QTest::qWait(80);
+    QCOMPARE(frames.size(), count);
+    QTest::keyRelease(&window, Qt::Key_W);
+
+    QTest::keyPress(&window, Qt::Key_A);
+    QTRY_VERIFY(frames.size() > count);
+    stage(3);
+    QTRY_COMPARE(badge->text(), "控制闭锁");
+    if (!dir.isEmpty())
+      window.grab().save(dir + "/locked.png");
+    QTest::qWait(80);
+    count = frames.size();
+    stage(-1);
+    stage(99);
+    QTest::keyClick(&window, Qt::Key_W);
+    QTest::qWait(100);
+    QCOMPARE(badge->text(), "控制闭锁");
+    QVERIFY(!network->sendKeyboardMouseControl(0, 0, 0, false, false, false, 1));
+    stage(4);
+    QTRY_COMPARE(badge->text(), "键鼠已接管");
+    QTest::qWait(80);
+    QCOMPARE(frames.size(), count);
+
+    // 高频调用实际发布入口，紧接着要求全零释放。观察者计入所有清理帧。
+    QElapsedTimer elapsed;
+    elapsed.start();
+    int accepted = 0;
+    while (elapsed.elapsed() < 2200) {
+      if (network->sendKeyboardMouseControl(0, 0, 0, true, false, false, 1)) {
+        ++accepted;
+        if (accepted % 8 == 0)
+          network->releaseKeyboardMouse();
+      }
+      QTest::qWait(1);
+    }
+    network->setKeyboardMouseEnabled(false);
+    QTest::qWait(120);
+    checkRelease();
+    QVERIFY(accepted > 20);
+    QCOMPARE(badge->text(), "键鼠只读");
+    QCOMPARE(frames.size(), times.size());
+    QCOMPARE(quint64(frames.size()), network->totalKeyboardMouseControlSent());
+    int peak = 0, releases = 0;
+    for (int i = 0, start = 0; i < times.size(); ++i) {
+      const auto ms = times.at(i).at(3).toLongLong();
+      while (ms - times.at(start).at(3).toLongLong() >= 1000)
+        ++start;
+      peak = qMax(peak, i - start + 1);
+      robomaster::KeyboardMouseControl msg;
+      QVERIFY(msg.ParseFromString(frames.at(i).at(1).toByteArray().toStdString()));
+      if (!msg.keyboard_value() && !msg.left_button_down())
+        ++releases;
+    }
+    qInfo() << "KeyboardMouseControl frames" << frames.size() << "releases" << releases
+            << "peak_1s" << peak;
+    QVERIFY(releases >= accepted / 8 + 1);
+    QVERIFY(peak <= 75);
+    count = frames.size();
+    network->setKeyboardMouseEnabled(true);
+    QTest::qWait(80);
+    QCOMPARE(frames.size(), count);
+    QTest::keyPress(&window, Qt::Key_W);
+    QTRY_VERIFY(frames.size() > count);
+    network->stopMqtt();
+    QTRY_COMPARE(badge->text(), "网络断开");
+    if (!dir.isEmpty())
+      window.grab().save(dir + "/offline.png");
+    QTest::qWait(80);
+    count = frames.size();
+    network->startMqtt(uri, "3");
+    QTRY_COMPARE(badge->text(), "键鼠已接管");
+    QTest::qWait(100);
+    QCOMPARE(frames.size(), count);
+    QTest::keyPress(&window, Qt::Key_D);
+    QTRY_VERIFY(frames.size() > count);
+    robomaster::KeyboardMouseControl resumed;
+    QVERIFY(resumed.ParseFromString(frames.last().at(1).toByteArray().toStdString()));
+    QCOMPARE(resumed.keyboard_value(), 8u); // 只有 D，断线前的 W 未恢复。
+    window.close();
+    QTest::qWait(100);
+    checkRelease();
+    QVERIFY(!network->isKeyboardMouseEnabled());
+    network->stopMqtt();
+    observer.disconnect();
   }
 
   void testMqttReconnectRestoresHudWithinOneSecond() {

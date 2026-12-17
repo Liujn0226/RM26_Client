@@ -88,11 +88,6 @@ void ConfigManager::onFileChanged(const QString &path) {
   }
 }
 
-bool ConfigManager::isKeyboardMouseEnabled() const {
-  const QJsonValue value = m_config["input"].toObject()["keyboard_mouse_enabled"];
-  return value.isBool() && value.toBool();
-}
-
 bool ConfigManager::isValidRenderBackend(const QString &backend) {
   return backend == QStringLiteral("auto") || backend == QStringLiteral("d3d11") ||
          backend == QStringLiteral("opengl") || backend == QStringLiteral("software");

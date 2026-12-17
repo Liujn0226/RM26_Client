@@ -578,6 +578,26 @@ MainWindow::MainWindow(QWidget *parent, bool startBackgroundServices)
 
   // 3. 信号-槽集中绑定
   setupConnections();
+  m_keyboardMouseBadge = new QLabel(this);
+  m_keyboardMouseBadge->setObjectName(QStringLiteral("keyboardMouseBadge"));
+  m_keyboardMouseBadge->setAttribute(Qt::WA_TransparentForMouseEvents);
+  m_keyboardMouseBadge->setAlignment(Qt::AlignCenter);
+  m_keyboardMouseBadge->setFixedSize(128, 28);
+  connect(m_networkManager, &NetworkManager::keyboardMouseStateChanged, this,
+          [this]() {
+            // 重新获得权限时也重建鼠标基准点，忽略只读期间的位移。
+            if (!m_networkManager->canSendKeyboardMouse())
+              resetKeyboardMouseControlState(false);
+            else
+              m_hasLastMousePos = false;
+            updateKeyboardMouseStatus();
+          });
+  connect(qApp, &QGuiApplication::applicationStateChanged, this,
+          [this]() { syncKeyboardMouseInputActive(); });
+  connect(qApp, &QCoreApplication::aboutToQuit, this, [this]() {
+    m_networkManager->setKeyboardMouseEnabled(false);
+  });
+  updateKeyboardMouseStatus();
   // 先完成 TacticalCommandPage 构造，再启用 Bound Loader。这样既保留 M 键
   // 的原有加载路径，也只让首次进入应用时默认显示大地图。
   setTacticalLargeMapMode(true);
@@ -606,7 +626,11 @@ MainWindow::MainWindow(QWidget *parent, bool startBackgroundServices)
   });
 }
 
-MainWindow::~MainWindow() { resetKeyboardMouseControlState(true); }
+MainWindow::~MainWindow() {
+  qApp->removeEventFilter(this);
+  m_networkManager->setKeyboardMouseEnabled(false);
+  resetKeyboardMouseControlState(false);
+}
 
 void MainWindow::toggleSettingsPanel() {
   qInfo() << "[tactical-login] toggleSettingsPanel"
@@ -646,8 +670,7 @@ void MainWindow::initializeCore() {
 
   // 初始化网络管理器
   const auto &config = ConfigManager::instance();
-  m_networkManager =
-      new NetworkManager(m_gameData, this, config.isKeyboardMouseEnabled());
+  m_networkManager = new NetworkManager(m_gameData, this);
 
   // 启动默认机器人身份以配置/环境变量为准，避免硬编码回落到 R3。
   m_selectedRobotTypeFromSettings = settingsRobotTypeLabel(
@@ -3775,6 +3798,7 @@ void MainWindow::applyTacticalMode(bool enabled) {
   }
 
   m_tacticalMode = enabled;
+  syncKeyboardMouseInputActive();
 
   // KeyboardMouseControl 只服务操作界面；切换 Ctrl+T 时立即清除按住状态，
   // 避免输入状态带入战术页。
@@ -3892,6 +3916,7 @@ void MainWindow::setTacticalLargeMapMode(bool enabled) {
   }
 
   m_tacticalLargeMapMode = enabled;
+  updateKeyboardMouseStatus();
   emit tacticalLargeMapModeChanged();
   scheduleOverlayLayerRestack();
   qInfo() << "MainWindow: Tactical large map"
@@ -4415,15 +4440,83 @@ void MainWindow::setupKeyboardMouseControlTimer() {
   }
   m_keyboardMouseControlTimer = new QTimer(this);
   m_keyboardMouseControlTimer->setTimerType(Qt::PreciseTimer);
-  m_keyboardMouseControlTimer->setInterval(13);
+  m_keyboardMouseControlTimer->setInterval(NetworkManager::KeyboardMouseIntervalMs);
   connect(m_keyboardMouseControlTimer, &QTimer::timeout, this,
           &MainWindow::flushKeyboardMouseControlFrame);
 }
 
+void MainWindow::syncKeyboardMouseInputActive() {
+  const bool active = isActiveWindow() &&
+      QGuiApplication::applicationState() == Qt::ApplicationActive &&
+      RM::InputHotkeyPolicy::canUseKeyboardMouseControl(
+          m_exchangeHintLoginActive, m_tacticalMode);
+  m_networkManager->setKeyboardMouseInputActive(active);
+  updateKeyboardMouseStatus();
+}
+
+void MainWindow::updateKeyboardMouseStatus() {
+  if (!m_keyboardMouseBadge)
+    return;
+  QString text = QStringLiteral("键鼠只读");
+  QString color = QStringLiteral("#c2cbd6");
+  if (!m_networkManager->keyboardMouseOnline()) {
+    text = QStringLiteral("网络断开");
+    color = QStringLiteral("#ff7878");
+  } else if (m_networkManager->keyboardMouseLocked()) {
+    text = QStringLiteral("控制闭锁");
+    color = QStringLiteral("#ffad49");
+  } else if (m_networkManager->canSendKeyboardMouse()) {
+    text = QStringLiteral("键鼠已接管");
+    color = QStringLiteral("#60e4a2");
+  }
+  m_keyboardMouseBadge->setText(text);
+  m_keyboardMouseBadge->setStyleSheet(QStringLiteral(
+      "background-color:rgba(14,22,31,225);color:%1;border:1px solid %1;"
+      "border-radius:5px;font-size:15px;font-weight:bold;").arg(color));
+  // 给大地图雷达时效、战术页链路信息和操作页调试按钮分别留出空间。
+  const int inset = !m_tacticalMode ? 56 : m_tacticalLargeMapMode
+      ? qMax(190, width() / 8) : 310;
+  m_keyboardMouseBadge->move(qMax(0, width() - m_keyboardMouseBadge->width() - inset), 6);
+  m_keyboardMouseBadge->raise();
+  if (auto *root = m_settingsPanelRoot.data()) {
+    root->setProperty("keyboardMouseEnabled", m_networkManager->isKeyboardMouseEnabled());
+    root->setProperty("keyboardMouseStatus", text);
+    root->setProperty("keyboardMouseColor", color);
+    root->setProperty("keyboardMouseTactical", m_tacticalMode);
+  }
+}
+
+void MainWindow::onKeyboardMouseToggleRequested() {
+  if (m_networkManager->isKeyboardMouseEnabled()) {
+    m_networkManager->setKeyboardMouseEnabled(false);
+    return;
+  }
+  QMessageBox box(QMessageBox::Warning, QStringLiteral("键鼠控制确认"),
+                  QStringLiteral("自定义客户端键鼠控制与官方客户端互斥。\n\n"
+                                 "请确认官方客户端已停止键鼠控制。\n是否继续开启？"),
+                  QMessageBox::NoButton, this);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+  box.setOption(QMessageBox::Option::DontUseNativeDialog);
+#endif
+  box.setStyleSheet(QStringLiteral(
+      "QMessageBox { background-color:#151d29; }"
+      "QLabel { color:#f1f5fb; font-size:15px; padding:6px; }"
+      "QLabel#qt_msgbox_label { min-width:340px; }"
+      "QPushButton { background-color:#26364b; color:white; border:1px solid #8195ad;"
+      "border-radius:4px; min-width:90px; padding:7px; font-size:14px; }"
+      "QPushButton:default { border-color:#58c4ff; }"
+      "QPushButton:hover { background-color:#345270; }"));
+  auto *cancel = box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+  auto *confirm = box.addButton(QStringLiteral("确认开启"), QMessageBox::AcceptRole);
+  box.setDefaultButton(cancel);
+  box.setEscapeButton(cancel);
+  box.exec();
+  if (box.clickedButton() == confirm)
+    m_networkManager->setKeyboardMouseEnabled(true);
+}
+
 bool MainWindow::canUseKeyboardMouseControl() const {
-  return m_networkManager && m_networkManager->isKeyboardMouseEnabled() &&
-         RM::InputHotkeyPolicy::canUseKeyboardMouseControl(
-             m_exchangeHintLoginActive, m_tacticalMode);
+  return m_networkManager && m_networkManager->canSendKeyboardMouse();
 }
 
 bool MainWindow::isKeyboardMouseControlBlocked() const {
@@ -4579,7 +4672,7 @@ bool MainWindow::handleKeyboardMouseControlKey(QKeyEvent *event,
     return false;
   }
 
-  if (event->modifiers() & (Qt::AltModifier | Qt::MetaModifier)) {
+  if (pressed && (event->modifiers() & (Qt::AltModifier | Qt::MetaModifier))) {
     return false;
   }
 
@@ -4612,6 +4705,8 @@ bool MainWindow::handleKeyboardMouseControlKey(QKeyEvent *event,
     return false;
   }
 
+  if (!pressed && !keyWasDown)
+    return false;
   if (pressed) {
     m_keyboardMouseMask |= keyMask;
   } else {
@@ -4654,6 +4749,10 @@ void MainWindow::handleKeyboardMouseButton(Qt::MouseButton button,
 }
 
 void MainWindow::handleKeyboardMouseMove(const QPoint &globalPos) {
+  if (!canUseKeyboardMouseControl()) {
+    m_hasLastMousePos = false;
+    return;
+  }
   if (m_keyboardMouseInternalMove) {
     m_keyboardMouseInternalMove = false;
     m_lastMousePos = globalPos;
@@ -4782,10 +4881,6 @@ void MainWindow::flushKeyboardMouseControlFrame() {
   const int mouseX = m_pendingMouseX;
   const int mouseY = m_pendingMouseY;
   const int mouseZ = m_pendingMouseZ;
-  m_pendingMouseX = 0;
-  m_pendingMouseY = 0;
-  m_pendingMouseZ = 0;
-
   const bool sent = m_networkManager->sendKeyboardMouseControl(
       mouseX, mouseY, mouseZ, m_keyboardMouseLeftDown,
       m_keyboardMouseRightDown, m_keyboardMouseMidDown, m_keyboardMouseMask);
@@ -4800,6 +4895,10 @@ void MainWindow::flushKeyboardMouseControlFrame() {
             << "sendReturned=" << sent;
   }
 
+  // 定时器与实际发布可能有微小偏差。仅在同一有效会话中保留未发的鼠标增量。
+  if (!sent && hasActiveState)
+    return;
+  m_pendingMouseX = m_pendingMouseY = m_pendingMouseZ = 0;
   m_keyboardMouseHadActiveState =
       m_keyboardMouseMask != 0 || m_keyboardMouseLeftDown ||
       m_keyboardMouseRightDown || m_keyboardMouseMidDown;
@@ -4809,12 +4908,8 @@ void MainWindow::flushKeyboardMouseControlFrame() {
 }
 
 void MainWindow::resetKeyboardMouseControlState(bool sendNeutral) {
-  const bool hadActiveState =
-      m_keyboardMouseHadActiveState || m_keyboardMouseMask != 0 ||
-      m_keyboardMouseLeftDown || m_keyboardMouseRightDown ||
-      m_keyboardMouseMidDown || m_pendingMouseX != 0 ||
-      m_pendingMouseY != 0 || m_pendingMouseZ != 0;
-
+  m_hasLastMousePos = false;
+  m_keyboardMouseInternalMove = false;
   m_keyboardMouseMask = 0;
   m_pendingMouseX = 0;
   m_pendingMouseY = 0;
@@ -4823,10 +4918,8 @@ void MainWindow::resetKeyboardMouseControlState(bool sendNeutral) {
   m_keyboardMouseRightDown = false;
   m_keyboardMouseMidDown = false;
 
-  if (sendNeutral && hadActiveState && m_networkManager) {
-    m_networkManager->sendKeyboardMouseControl(0, 0, 0, false, false, false,
-                                               0);
-  }
+  if (sendNeutral && m_networkManager)
+    m_networkManager->releaseKeyboardMouse();
   m_keyboardMouseHadActiveState = false;
   if (m_keyboardMouseControlTimer) {
     m_keyboardMouseControlTimer->stop();
@@ -5185,6 +5278,8 @@ void MainWindow::setupKeyPanels() {
     // 连接登录请求信号
     QObject *root = m_qmlSettingsPanel->rootObject();
     if (root) {
+      connect(root, SIGNAL(keyboardMouseToggleRequested()), this,
+              SLOT(onKeyboardMouseToggleRequested()));
       connect(root, SIGNAL(loginRequested(QString)), this,
               SLOT(onSettingsLoginRequested(QString)));
       connect(root, SIGNAL(logoutRequested()), this,
@@ -5876,6 +5971,24 @@ void MainWindow::updateSiloPanelVisibility() {
 
 // --- 全局事件过滤器 - 替代 event() 和 keyPressEvent() 处理全局快捷键 ---
 bool MainWindow::eventFilter(QObject *obj, QEvent *event) {
+  if (obj == this) {
+    if (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::Hide) {
+      m_networkManager->setKeyboardMouseInputActive(false);
+      resetKeyboardMouseControlState(true);
+    } else if (event->type() == QEvent::WindowActivate) {
+      syncKeyboardMouseInputActive();
+    } else if (event->type() == QEvent::FocusOut) {
+      resetKeyboardMouseControlState(true);
+    } else if (event->type() == QEvent::Close) {
+      m_networkManager->setKeyboardMouseEnabled(false);
+      resetKeyboardMouseControlState(false);
+    }
+  }
+  if (QApplication::activeModalWidget())
+    return QMainWindow::eventFilter(obj, event);
+  if (obj == m_qmlSettingsPanel && (event->type() == QEvent::Show ||
+                                    event->type() == QEvent::Hide))
+    resetKeyboardMouseControlState(true);
   if (event->type() == QEvent::Show) {
     if (QWidget *widget = qobject_cast<QWidget *>(obj);
         widget && isInputEventFromClientWindow(widget)) {
@@ -7013,6 +7126,7 @@ void MainWindow::wheelEvent(QWheelEvent *event) {
 
 void MainWindow::resizeEvent(QResizeEvent *event) {
   QMainWindow::resizeEvent(event);
+  updateKeyboardMouseStatus();
   updatePopupResolutionScaling();
   //面板大小自适应
   applyPanelResolutionScaling();
@@ -7180,8 +7294,9 @@ void MainWindow::resizeEvent(QResizeEvent *event) {
  */
 void MainWindow::onSettingsLoginRequested(const QString &robotType) {
   qDebug() << "Login requested for:" << robotType;
-  resetKeyboardMouseControlState(false);
+  resetKeyboardMouseControlState(true);
   m_exchangeHintLoginActive = true;
+  syncKeyboardMouseInputActive();
   applySettingsRobotSelection(robotType,
                               resolveRobotIdFromSettingsSelection(robotType));
 #ifdef RM_HAS_MQTT
@@ -7210,6 +7325,8 @@ void MainWindow::onCommonCommandRequested(int commandType, int param) {
 void MainWindow::onSettingsLogoutRequested() {
   resetKeyboardMouseControlState(true);
   m_exchangeHintLoginActive = false;
+  m_networkManager->setKeyboardMouseEnabled(false);
+  syncKeyboardMouseInputActive();
 #ifdef RM_HAS_MQTT
   if (m_networkManager)
     m_networkManager->stopMqtt();

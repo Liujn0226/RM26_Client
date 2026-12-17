@@ -29,6 +29,7 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QNetworkProxy>
+#include <QThread>
 #include <cstring>
 #include <QDateTime>
 #include <algorithm>
@@ -203,10 +204,20 @@ void dumpMqttEvent(const QString &stage, const QString &topic,
  * @param gameData 比赛数据中心指针
  * @param parent   Qt 父对象
  */
-NetworkManager::NetworkManager(GameData *gameData, QObject *parent,
-                               bool keyboardMouseEnabled)
-    : QObject(parent), m_gameData(gameData),
-      m_keyboardMouseEnabled(keyboardMouseEnabled) {
+NetworkManager::NetworkManager(GameData *gameData, QObject *parent)
+    : QObject(parent), m_gameData(gameData) {
+  m_keyboardMouseReleaseTimer.setSingleShot(true);
+  m_keyboardMouseReleaseTimer.setTimerType(Qt::PreciseTimer);
+  connect(&m_keyboardMouseReleaseTimer, &QTimer::timeout, this,
+          &NetworkManager::releaseKeyboardMouse);
+  if (m_gameData) {
+    connect(m_gameData, &GameData::gameStageChanged, this, [this]() {
+      if (keyboardMouseLocked())
+        discardKeyboardMouseState();
+      emit keyboardMouseStateChanged();
+    });
+  }
+
   // 创建 UDP 套接字，设置 this 为父对象以便自动内存管理
   m_udpSocket = new QUdpSocket(this);
   // 环境里可能存在 HTTP/SOCKS 代理；UDP bind 在代理模式下会失败。
@@ -551,31 +562,97 @@ void NetworkManager::sendDartCommand(uint32_t targetId, bool open, bool launchCo
 #endif
 }
 
+bool NetworkManager::keyboardMouseOnline() const {
+#ifdef RM_HAS_MQTT
+  return isMqttConnected();
+#else
+  return false;
+#endif
+}
+
+bool NetworkManager::keyboardMouseLocked() const {
+  return m_gameData && m_gameData->getGameState().lastMqttStage == GameStage::COUNTDOWN;
+}
+
+bool NetworkManager::canSendKeyboardMouse() const {
+  return m_keyboardMouseEnabled && m_keyboardMouseInputActive &&
+         !keyboardMouseLocked() && keyboardMouseOnline();
+}
+
+void NetworkManager::discardKeyboardMouseState() {
+  m_keyboardMouseReleaseTimer.stop();
+  m_keyboardMouseNeedsRelease = false;
+  // 保留上一次发布时间，快速切换也不能绕过限频。
+}
+
+void NetworkManager::setKeyboardMouseEnabled(bool enabled) {
+  if (enabled == m_keyboardMouseEnabled)
+    return;
+  if (!enabled && m_keyboardMouseNeedsRelease && keyboardMouseOnline() &&
+      !keyboardMouseLocked()) {
+    // 关闭/退出后不再排队。若刚发过按下帧，等到允许释放的时刻再撤销权限。
+    const int wait = keyboardMouseWaitMs();
+    if (wait > 0)
+      QThread::msleep(wait);
+    releaseKeyboardMouse();
+  }
+  discardKeyboardMouseState();
+  m_keyboardMouseEnabled = enabled;
+  emit keyboardMouseStateChanged();
+}
+
+void NetworkManager::setKeyboardMouseInputActive(bool active) {
+  if (m_keyboardMouseInputActive == active)
+    return;
+  m_keyboardMouseInputActive = active;
+  if (!active)
+    releaseKeyboardMouse();
+  emit keyboardMouseStateChanged();
+}
+
+int NetworkManager::keyboardMouseWaitMs() const {
+  if (!m_keyboardMouseLastPublish.isValid())
+    return 0;
+  const auto elapsed = m_keyboardMouseLastPublish.nsecsElapsed() / 1000000;
+  return elapsed >= KeyboardMouseIntervalMs ? 0 : KeyboardMouseIntervalMs - int(elapsed);
+}
+
+void NetworkManager::releaseKeyboardMouse() {
+  if (!m_keyboardMouseNeedsRelease)
+    return;
+  if (!m_keyboardMouseEnabled || keyboardMouseLocked() || !keyboardMouseOnline()) {
+    discardKeyboardMouseState();
+    return;
+  }
+  // 失焦时只允许补一帧全零，不缓存移动、按键等旧动作。
+  const int wait = keyboardMouseWaitMs();
+  if (wait > 0) {
+    m_keyboardMouseReleaseTimer.start(wait);
+    return;
+  }
+  publishKeyboardMouse(0, 0, 0, false, false, false, 0);
+}
+
 bool NetworkManager::sendKeyboardMouseControl(
     int mouseX, int mouseY, int mouseZ, bool leftButtonDown,
     bool rightButtonDown, bool midButtonDown, quint32 keyboardValue) {
-  if (!m_keyboardMouseEnabled) {
+  if (!canSendKeyboardMouse() || m_keyboardMouseReleaseTimer.isActive())
+    return false;
+  if (keyboardMouseWaitMs() > 0) {
+    if (!mouseX && !mouseY && !mouseZ && !leftButtonDown && !rightButtonDown &&
+        !midButtonDown && !keyboardValue)
+      releaseKeyboardMouse();
     return false;
   }
+  return publishKeyboardMouse(mouseX, mouseY, mouseZ, leftButtonDown,
+                              rightButtonDown, midButtonDown, keyboardValue);
+}
+
+bool NetworkManager::publishKeyboardMouse(
+    int mouseX, int mouseY, int mouseZ, bool leftButtonDown,
+    bool rightButtonDown, bool midButtonDown, quint32 keyboardValue) {
 #ifdef RM_HAS_MQTT
-  constexpr qint64 kKeyboardMouseMinIntervalMs = 13; // 最高约 75 Hz。
-  const bool isNeutralFrame =
-      mouseX == 0 && mouseY == 0 && mouseZ == 0 && !leftButtonDown &&
-      !rightButtonDown && !midButtonDown && keyboardValue == 0;
   const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-  if (!isNeutralFrame && m_lastKeyboardMouseControlAttemptMs > 0 &&
-      (nowMs - m_lastKeyboardMouseControlAttemptMs) <
-          kKeyboardMouseMinIntervalMs) {
-    if (qEnvironmentVariableIsSet("RM_KEYBOARD_MOUSE_TRACE")) {
-      qInfo() << "[keyboard-mouse-trace] stage=network-throttled"
-              << "elapsedMs="
-              << (nowMs - m_lastKeyboardMouseControlAttemptMs)
-              << "minimumMs=" << kKeyboardMouseMinIntervalMs
-              << "mouseX=" << mouseX << "mouseY=" << mouseY
-              << "keyboardValue=" << Qt::hex << keyboardValue << Qt::dec;
-    }
-    return false;
-  }
   m_lastKeyboardMouseControlAttemptMs = nowMs;
 
   m_lastKeyboardMouseX = mouseX;
@@ -605,10 +682,15 @@ bool NetworkManager::sendKeyboardMouseControl(
   const QByteArray payload(buffer.data(), static_cast<int>(buffer.size()));
 
   if (m_mqttManager && m_mqttManager->isConnected()) {
-    // KeyboardMouseControl 发送频率较高；在 UI 线程等待 QoS 完成会增加延迟并造成卡顿。
+    // QoS 0、非保留消息，避免断线后重传旧动作。
     const bool published =
-        m_mqttManager->publish(QStringLiteral("KeyboardMouseControl"), payload,
-                               1, 0);
+        m_mqttManager->publish(QStringLiteral("KeyboardMouseControl"), payload, 0, 0);
+    if (published) {
+      m_keyboardMouseLastPublish.start();
+      m_keyboardMouseReleaseTimer.stop();
+      m_keyboardMouseNeedsRelease = leftButtonDown || rightButtonDown ||
+                                    midButtonDown || keyboardValue != 0;
+    }
     if (qEnvironmentVariableIsSet("RM_KEYBOARD_MOUSE_TRACE")) {
       qInfo() << "[keyboard-mouse-trace] stage=mqtt-publish"
               << "topic=KeyboardMouseControl"
@@ -973,8 +1055,10 @@ void NetworkManager::startMqtt(const QString &brokerUri,
             // 启动 MQTT 消息日志会话
             MqttLogger::instance()->startSession();
           } else {
+            discardKeyboardMouseState();
             MqttLogger::instance()->stopSession();
           }
+          emit keyboardMouseStateChanged();
         });
     connect(m_mqttManager, &MqttManager::errorOccurred, this,
             &NetworkManager::errorOccurred);

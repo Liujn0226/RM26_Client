@@ -200,6 +200,12 @@ Rectangle {
     signal miniMapVisibilityChanged(bool visible)
     signal displayModeChanged(string mode)
 
+    signal keyboardMouseToggleRequested()
+    property bool keyboardMouseEnabled: false
+    property string keyboardMouseStatus: "键鼠只读"
+    property color keyboardMouseColor: "#c2cbd6"
+    property bool keyboardMouseTactical: false
+
     signal closed
 
     // -------------------------------------------------------------------------
@@ -232,6 +238,50 @@ Rectangle {
 
             Item {
                 Layout.fillWidth: true
+            }
+
+            Text {
+                text: "输入设置  /  键鼠控制"
+                color: "#e1e9f1"
+                font.pixelSize: root.height * 0.034
+            }
+            Button {
+                objectName: "keyboardMouseToggle"
+                Layout.preferredWidth: root.height * 0.19
+                Layout.preferredHeight: root.height * 0.07
+                text: root.keyboardMouseEnabled ? "已开启" : "已关闭"
+                Accessible.name: "键鼠控制 " + text
+                focusPolicy: Qt.NoFocus
+                background: Rectangle {
+                    radius: 5
+                    color: parent.down ? "#285371" : "#182536"
+                    border.color: root.keyboardMouseEnabled ? "#60e4a2" : "#8493a8"
+                }
+                contentItem: Text {
+                    text: parent.text
+                    color: root.keyboardMouseEnabled ? "#60e4a2" : "#d3deeb"
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                    font.pixelSize: root.height * 0.032
+                }
+                onClicked: root.keyboardMouseToggleRequested()
+            }
+            Text {
+                text: root.keyboardMouseStatus
+                color: root.keyboardMouseColor
+                font.bold: true
+                font.pixelSize: root.height * 0.033
+            }
+            Text {
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+                color: "#b5c4d6"
+                font.pixelSize: root.height * 0.03
+                text: root.keyboardMouseStatus === "控制闭锁" ? "五秒倒计时，禁止发送键鼠"
+                    : !root.keyboardMouseEnabled ? "只读模式，不发送键鼠"
+                    : !root.hasActiveRobot ? "请先登录机器人"
+                    : root.keyboardMouseTactical ? "按 Ctrl+T 切到操作界面后生效"
+                    : root.keyboardMouseStatus === "键鼠已接管" ? "关闭面板后可操作" : "暂不发送键鼠"
             }
 
             Text {

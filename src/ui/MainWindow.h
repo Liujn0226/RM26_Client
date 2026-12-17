@@ -160,6 +160,7 @@ private slots:
    */
   void onSettingsLoginRequested(const QString &robotType);
   void onSettingsLogoutRequested();
+  void onKeyboardMouseToggleRequested();
   void onCommonCommandRequested(int commandType, int param);
 
   // --- 由 Lambda 拆出的内部私有槽函数 ---
@@ -432,6 +433,9 @@ private:
   QQuickWidget *m_leftBottomPanel = nullptr; // 左下角面板 (QML)
 
   // --- 浮动信息 ---
+  QLabel *m_keyboardMouseBadge = nullptr;
+  void updateKeyboardMouseStatus();
+  void syncKeyboardMouseInputActive();
   QLabel *m_fpsLabel = nullptr;     // FPS帧率标签
   QLabel *m_pingLabel = nullptr;    // Ping延迟标签
   QLabel *m_networkLabel = nullptr; // 网络状态标签

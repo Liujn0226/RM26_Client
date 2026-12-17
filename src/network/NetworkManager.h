@@ -31,6 +31,8 @@
 // --- 头文件包含 ---
 #include "../core/GameData.h" // 比赛数据中心，用于存储解析后的比赛状态
 #include "Protocol.h"         // 协议处理类，提供 Protobuf 序列化/反序列化
+#include <QElapsedTimer>
+#include <QTimer>
 #include <QHostAddress>       // Qt 网络地址类
 #include <QObject>            // Qt 基础对象类
 #include <QUdpSocket>         // Qt UDP 套接字类
@@ -71,12 +73,9 @@ public:
    * @param gameData 比赛数据指针，用于存储解析后的数据
    * @param parent   Qt 父对象，用于内存管理
    *
-   * @param keyboardMouseEnabled 是否允许上报键鼠控制，启动时读取
-   *
    * @note gameData 不能为 nullptr，否则数据无法更新
    */
-  explicit NetworkManager(GameData *gameData, QObject *parent = nullptr,
-                          bool keyboardMouseEnabled = false);
+  explicit NetworkManager(GameData *gameData, QObject *parent = nullptr);
 
   /**
    * @brief 析构函数
@@ -84,7 +83,15 @@ public:
    */
   ~NetworkManager();
 
+  static constexpr int KeyboardMouseIntervalMs = 14;
   bool isKeyboardMouseEnabled() const { return m_keyboardMouseEnabled; }
+  bool keyboardMouseLocked() const;
+  bool keyboardMouseOnline() const;
+  bool canSendKeyboardMouse() const;
+  // 仅供主窗口在用户明确确认后调用，不从配置或 QML 直接授权。
+  void setKeyboardMouseEnabled(bool enabled);
+  void setKeyboardMouseInputActive(bool active);
+  void releaseKeyboardMouse();
 
   // --- 连接控制 ---
 
@@ -308,6 +315,7 @@ public:
   Q_INVOKABLE void sendRuneActivate(uint32_t activate);
 
 signals:
+  void keyboardMouseStateChanged();
   // --- 信号定义 ---
 
   /**
@@ -385,7 +393,15 @@ private:
 
   QUdpSocket *m_udpSocket; ///< UDP 套接字实例
   GameData *m_gameData;    ///< 比赛数据中心指针（不拥有所有权）
-  const bool m_keyboardMouseEnabled;
+  bool m_keyboardMouseEnabled = false;
+  bool m_keyboardMouseInputActive = false;
+  bool m_keyboardMouseNeedsRelease = false;
+  QElapsedTimer m_keyboardMouseLastPublish;
+  QTimer m_keyboardMouseReleaseTimer;
+  void discardKeyboardMouseState();
+  int keyboardMouseWaitMs() const;
+  bool publishKeyboardMouse(int mouseX, int mouseY, int mouseZ, bool left,
+                            bool right, bool middle, quint32 keys);
 
   /**
    * @brief 处理接收到的数据
