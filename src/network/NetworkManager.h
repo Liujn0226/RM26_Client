@@ -85,7 +85,11 @@ public:
 
   static constexpr int KeyboardMouseIntervalMs = 14;
   bool isKeyboardMouseEnabled() const { return m_keyboardMouseEnabled; }
-  bool keyboardMouseLocked() const;
+  enum class ControlGate { AwaitingStage, Countdown, Stale, Open };
+  ControlGate controlGate() const;
+  // 仅用于延迟操作入队前检查。发布时仍须再次检查。
+  bool checkControlGate(const QString &topic);
+  bool keyboardMouseLocked() const { return controlGate() != ControlGate::Open; }
   bool keyboardMouseOnline() const;
   bool canSendKeyboardMouse() const;
   // 仅供主窗口在用户明确确认后调用，不从配置或 QML 直接授权。
@@ -250,7 +254,7 @@ public:
    * @param x             地图 X 坐标（米）
    * @param y             地图 Y 坐标（米）
    */
-  void sendMapClickInfo(quint32 targetRobotId, float x, float y, int type = 1,
+  bool sendMapClickInfo(quint32 targetRobotId, float x, float y, int type = 1,
                         int ascii = 0, int enemyId = 0,
                         bool sendAll = false);
 
@@ -312,9 +316,11 @@ public:
    * @param activate 激活标志（1=激活）
    * @note 官方 V1.3.0 协议，Topic: "RuneActivateCommand"
    */
-  Q_INVOKABLE void sendRuneActivate(uint32_t activate);
+  Q_INVOKABLE bool sendRuneActivate(uint32_t activate);
 
 signals:
+  void controlGateChanged();
+  void controlRejected(const QString &topic, const QString &reason);
   void keyboardMouseStateChanged();
   // --- 信号定义 ---
 
@@ -393,6 +399,12 @@ private:
 
   QUdpSocket *m_udpSocket; ///< UDP 套接字实例
   GameData *m_gameData;    ///< 比赛数据中心指针（不拥有所有权）
+  ControlGate m_lastNotifiedGate = ControlGate::AwaitingStage;
+  void refreshControlGate();
+  bool rejectControl(const QString &topic, const QString &reason);
+#ifdef RM_HAS_MQTT
+  bool publishControl(const QString &topic, const QByteArray &payload);
+#endif
   bool m_keyboardMouseEnabled = false;
   bool m_keyboardMouseInputActive = false;
   bool m_keyboardMouseNeedsRelease = false;

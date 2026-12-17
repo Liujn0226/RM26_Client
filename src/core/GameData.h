@@ -749,6 +749,11 @@ public:
   static constexpr int kRobotHealthTimeoutMs = 3000;
   static constexpr int kRadarTimeoutMs = 1500;
 
+  // 发送前直接读取单调时钟，不能等待下一次 100 ms UI 刷新。
+  TelemetryTiming::State mqttStageFreshness() const {
+    return m_gameStatusTiming.state(kGameStatusTimeoutMs);
+  }
+  void invalidateMqttStage();
   int gameStatusFreshness() const { return m_gameStatusFreshnessState; }
   int robotPositionFreshness() const { return m_robotPositionFreshnessState; }
   int robotHealthFreshness() const { return m_robotHealthFreshnessState; }
@@ -1292,6 +1297,7 @@ signals:
   void killEventOccurred(const KillRecord &record);
   void gameTimeUpdated(quint16 remainingTime);
   void gameStageChanged(GameStage newStage);
+  void mqttStageChanged();
   void videoSourceChanged(const QString &url, bool isPlaying);
   void robotPositionUpdated(quint8 robotId, float x, float y, float angle,
                             quint8 isHighLight);

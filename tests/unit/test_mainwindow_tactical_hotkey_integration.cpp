@@ -317,7 +317,10 @@ private slots:
       status.set_stage_countdown_sec(0);
       QVERIFY(observer.publish("GameStatus", QByteArray::fromStdString(status.SerializeAsString()), 0));
     };
+    QTRY_COMPARE(badge->text(), "阶段未知·只读");
     const auto dir = qEnvironmentVariable("RM_TEST_INPUT_SCREENSHOTS");
+    if (!dir.isEmpty())
+      window.grab().save(dir + "/unknown.png");
     stage(4);
     QTRY_COMPARE(badge->text(), "键鼠只读");
     if (!dir.isEmpty())
@@ -382,6 +385,23 @@ private slots:
     QTest::qWait(80);
     QCOMPARE(frames.size(), count);
 
+    // 即使阶段数值相同，重新收到有效阶段也必须从过期恢复，且不恢复旧输入。
+    QTRY_COMPARE(badge->text(), "阶段过期·只读");
+    if (!dir.isEmpty())
+      window.grab().save(dir + "/stale.png");
+    QTest::keyClick(&window, Qt::Key_W);
+    stage(-1);
+    stage(99);
+    QTest::qWait(100);
+    QCOMPARE(badge->text(), "阶段过期·只读");
+    stage(4);
+    QTRY_COMPARE(badge->text(), "键鼠已接管");
+    QTest::qWait(80);
+    QCOMPARE(frames.size(), count);
+    QTimer heartbeat;
+    connect(&heartbeat, &QTimer::timeout, &window, [&]() { stage(4); });
+    heartbeat.start(400);
+
     // 高频调用实际发布入口，紧接着要求全零释放。观察者计入所有清理帧。
     QElapsedTimer elapsed;
     elapsed.start();
@@ -422,6 +442,7 @@ private slots:
     QCOMPARE(frames.size(), count);
     QTest::keyPress(&window, Qt::Key_W);
     QTRY_VERIFY(frames.size() > count);
+    heartbeat.stop();
     network->stopMqtt();
     QTRY_COMPARE(badge->text(), "网络断开");
     if (!dir.isEmpty())
@@ -429,6 +450,8 @@ private slots:
     QTest::qWait(80);
     count = frames.size();
     network->startMqtt(uri, "3");
+    QTRY_COMPARE(badge->text(), "阶段未知·只读");
+    stage(4);
     QTRY_COMPARE(badge->text(), "键鼠已接管");
     QTest::qWait(100);
     QCOMPARE(frames.size(), count);

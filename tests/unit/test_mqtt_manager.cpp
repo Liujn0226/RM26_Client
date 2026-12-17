@@ -162,9 +162,131 @@ private slots:
     QVERIFY(!network.sendCustomControl({}));
     QTest::ignoreMessage(QtWarningMsg, "CustomControl: invalid data length 61");
     QVERIFY(!network.sendCustomControl(QByteArray(61, 'x')));
-    QTest::ignoreMessage(QtWarningMsg, "CustomControl: broker not connected");
+    robomaster::GameStatus status;
+    status.set_current_stage(4);
+    game.updateGameStatus(status);
+    QSignalSpy denied(&network, &Network::controlRejected);
     QVERIFY(!network.sendCustomControl(QByteArray(60, 'x')));
+    QCOMPARE(denied.count(), 1);
+    QCOMPARE(denied.first().at(1).toString(), "DISCONNECTED");
     QCOMPARE(sent.count(), 0);
+  }
+
+  void testControlGateAllRoutes() {
+    GameData game;
+    Network network(&game);
+    QSignalSpy denied(&network, &Network::controlRejected);
+    QSignalSpy sent(&network, &Network::dataSent);
+    auto status = [&](int stage) {
+      robomaster::GameStatus msg;
+      if (stage >= 0)
+        msg.set_current_stage(stage);
+      msg.set_stage_countdown_sec(0);
+      game.updateGameStatus(msg);
+    };
+    auto checkAll = [&](const QString &reason) {
+      denied.clear();
+      network.sendCommonCommand(3, 1);
+      network.sendDartCommand(1, true, false);
+      network.sendMapClickInfo(3, 1, 2);
+      network.sendAssemblyCommand(1, 1);
+      network.sendRobotPerformanceSelection(1, 1, 0);
+      QVERIFY(!network.sendRuneActivate(1));
+      QVERIFY(!network.sendCustomControl("test"));
+      QVERIFY(!network.sendKeyboardMouseControl(0, 0, 0, false, false, false, 1));
+      network.sendData("test", QHostAddress::LocalHost, 0);
+      robomaster::RoboMasterMessage envelope;
+      envelope.mutable_common_command()->set_cmd_type(3);
+      network.sendData(envelope, QHostAddress::LocalHost, 0);
+      envelope.mutable_map_click()->set_mode(1);
+      network.sendData(envelope, QHostAddress::LocalHost, 0);
+      network.sendMapMarking(1, 2, 1);
+      network.sendRobotCommand(1, 3);
+      const QStringList expected = {"CommonCommand", "DartCommand", "MapClickInfoNotify",
+          "AssemblyCommand", "RobotPerformanceSelectionCommand", "RuneActivateCommand",
+          "CustomControl", "KeyboardMouseControl", "CustomControl", "CommonCommand",
+          "MapClickInfoNotify", "MapMarking", "RobotCommand"};
+      QCOMPARE(denied.size(), expected.size());
+      for (int i = 0; i < expected.size(); ++i) {
+        QCOMPARE(denied.at(i).first().toString(), expected.at(i));
+        QCOMPARE(denied.at(i).last().toString(), reason);
+      }
+      QCOMPARE(sent.count(), 0);
+    };
+    status(-1);
+    status(99);
+    checkAll("STAGE_UNKNOWN");
+    status(3);
+    status(-1);
+    status(99);
+    checkAll("COUNTDOWN");
+    status(4);
+    QCOMPARE(network.controlGate(), Network::ControlGate::Open);
+    // 不处理 100 ms 刷新定时器，验证发布入口直接读取时钟。
+    QTest::qSleep(GameData::kGameStatusTimeoutMs + 10);
+    checkAll("STAGE_STALE");
+    status(4);
+    QCOMPARE(network.controlGate(), Network::ControlGate::Open);
+    status(0);
+    QCOMPARE(network.controlGate(), Network::ControlGate::Open);
+  }
+
+  void testControlGateOnLocalBroker() {
+    const int port = qEnvironmentVariableIntValue("RM_TEST_MQTT_PORT");
+    if (!port) QSKIP("Set RM_TEST_MQTT_PORT to an isolated local test broker");
+    const auto uri = QStringLiteral("tcp://127.0.0.1:%1").arg(port);
+    GameData game;
+    Network network(&game);
+    MqttManager peer;
+    QSignalSpy received(&peer, &MqttManager::messageReceived);
+    QSignalSpy sent(&network, &Network::dataSent);
+    const QStringList topics = {"CommonCommand", "DartCommand", "MapClickInfoNotify",
+        "AssemblyCommand", "RobotPerformanceSelectionCommand", "RuneActivateCommand",
+        "CustomControl", "KeyboardMouseControl"};
+    peer.connectToBrokerAsync(uri, "gate-observer", topics);
+    network.startMqtt(uri, "gate-client");
+    QTRY_VERIFY(peer.isConnected() && network.isMqttConnected());
+    auto stage = [&](int value) {
+      robomaster::GameStatus msg;
+      msg.set_current_stage(value);
+      msg.set_stage_countdown_sec(0);
+      QVERIFY(peer.publish("GameStatus", QByteArray::fromStdString(msg.SerializeAsString()), 0));
+    };
+    network.setKeyboardMouseEnabled(true);
+    network.setKeyboardMouseInputActive(true);
+    auto attempt = [&]() {
+      network.sendCommonCommand(3, 1);
+      network.sendDartCommand(1, true, false);
+      network.sendMapClickInfo(3, 1, 2);
+      network.sendAssemblyCommand(1, 1);
+      network.sendRobotPerformanceSelection(1, 1, 0);
+      network.sendRuneActivate(1);
+      network.sendCustomControl("test");
+      network.sendKeyboardMouseControl(0, 0, 0, false, false, false, 1);
+    };
+    attempt();
+    stage(3);
+    QTRY_COMPARE(network.controlGate(), Network::ControlGate::Countdown);
+    attempt();
+    stage(4);
+    QTRY_COMPARE(network.controlGate(), Network::ControlGate::Open);
+    QTest::qWait(200);
+    QCOMPARE(received.count(), 0);
+    QCOMPARE(sent.count(), 0);
+    attempt();
+    QTRY_COMPARE(received.size(), topics.size());
+    QCOMPARE(sent.size(), topics.size());
+    for (int i = 0; i < topics.size(); ++i)
+      QCOMPARE(received.at(i).first().toString(), topics.at(i));
+    QTRY_COMPARE(network.controlGate(), Network::ControlGate::Stale);
+    attempt();
+    stage(4);
+    QTRY_COMPARE(network.controlGate(), Network::ControlGate::Open);
+    QTest::qWait(200);
+    QCOMPARE(received.size(), topics.size());
+    QCOMPARE(sent.size(), topics.size());
+    network.stopMqtt();
+    peer.disconnect();
   }
 
   void testCustomRoutesOnLocalBroker() {
@@ -187,6 +309,9 @@ private slots:
     QVERIFY(peer.subscribe(QStringLiteral("CustomControl")));
 
     const QByteArray control = QByteArray::fromHex("0001ff").leftJustified(60, '\0');
+    robomaster::GameStatus status;
+    status.set_current_stage(4);
+    game.updateGameStatus(status);
     QVERIFY(network.sendCustomControl(control));
     QVERIFY(!network.sendCustomControl(control + 'x'));
     network.sendData(control + 'x', QHostAddress::LocalHost, 0);

@@ -277,7 +277,9 @@ Rectangle {
                 elide: Text.ElideRight
                 color: "#b5c4d6"
                 font.pixelSize: root.height * 0.03
-                text: root.keyboardMouseStatus === "控制闭锁" ? "五秒倒计时，禁止发送键鼠"
+                text: root.keyboardMouseStatus === "控制闭锁" ? "五秒倒计时，禁止发送控制消息"
+                    : root.keyboardMouseStatus === "阶段未知·只读" ? "等待裁判发送有效比赛阶段"
+                    : root.keyboardMouseStatus === "阶段过期·只读" ? "比赛阶段已超时，等待有效阶段"
                     : !root.keyboardMouseEnabled ? "只读模式，不发送键鼠"
                     : !root.hasActiveRobot ? "请先登录机器人"
                     : root.keyboardMouseTactical ? "按 Ctrl+T 切到操作界面后生效"

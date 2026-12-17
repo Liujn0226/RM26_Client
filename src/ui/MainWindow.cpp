@@ -583,6 +583,13 @@ MainWindow::MainWindow(QWidget *parent, bool startBackgroundServices)
   m_keyboardMouseBadge->setAttribute(Qt::WA_TransparentForMouseEvents);
   m_keyboardMouseBadge->setAlignment(Qt::AlignCenter);
   m_keyboardMouseBadge->setFixedSize(128, 28);
+  connect(m_networkManager, &NetworkManager::controlGateChanged, this, [this]() {
+    if (!m_networkManager->keyboardMouseLocked())
+      return;
+    m_outpostForwardTimer->stop();
+    clearMiniMapCommandMode();
+    endRuneHoldShortcut();
+  });
   connect(m_networkManager, &NetworkManager::keyboardMouseStateChanged, this,
           [this]() {
             // 重新获得权限时也重建鼠标基准点，忽略只读期间的位移。
@@ -1939,7 +1946,8 @@ void MainWindow::onRunePanelActivateRequested() {
     return;
   }
 
-  m_networkManager->sendRuneActivate(1);
+  if (!m_networkManager->sendRuneActivate(1))
+    return;
 
   if (m_qmlRunePanel && m_qmlRunePanel->status() == QQuickWidget::Ready) {
     if (QObject *rootObj = m_qmlRunePanel->rootObject()) {
@@ -4016,6 +4024,8 @@ bool MainWindow::tryHandleRuneHoldShortcut() {
     return false;
   }
 
+  if (!m_networkManager->checkControlGate(QStringLiteral("RuneActivateCommand")))
+    return true;
   if (QObject *rootObj = m_qmlRunePanel->rootObject()) {
     QMetaObject::invokeMethod(rootObj, "beginHold");
   }
@@ -4401,27 +4411,25 @@ void MainWindow::handleMiniMapClick(qreal x, qreal y) {
     return;
   }
 
+  if (!m_networkManager)
+    return;
+#ifdef RM_HAS_MQTT
+  if (!m_networkManager->sendMapClickInfo(
+          static_cast<quint32>(currentMiniMapTargetRobotId()),
+          static_cast<float>(normX * 28.0), static_cast<float>(normY * 15.0),
+          m_pendingMiniMapMarkType, 0, 0, canBroadcastMiniMapCommand()))
+    return;
+#else
+  if (!m_networkManager->checkControlGate(QStringLiteral("MapMarking")))
+    return;
+  m_networkManager->sendMapMarking(static_cast<float>(normX),
+                                   static_cast<float>(normY), m_pendingMiniMapMarkType);
+#endif
   for (auto *map : m_miniMaps) {
     miniMapAddCommandMarker(map, normX, normY, m_pendingMiniMapMarkType,
                             m_pendingMiniMapCommandLabel);
   }
   m_miniMapMarkCooldownUntilMs = nowMs + 1500;
-
-  if (m_networkManager) {
-#ifndef RM_HAS_MQTT
-    m_networkManager->sendMapMarking(static_cast<float>(normX),
-                                     static_cast<float>(normY),
-                                     m_pendingMiniMapMarkType);
-#endif
-#ifdef RM_HAS_MQTT
-    if (m_networkManager->isMqttConnected()) {
-      m_networkManager->sendMapClickInfo(
-          static_cast<quint32>(currentMiniMapTargetRobotId()),
-          static_cast<float>(normX * 28.0), static_cast<float>(normY * 15.0),
-          m_pendingMiniMapMarkType, 0, 0, canBroadcastMiniMapCommand());
-    }
-#endif
-  }
 
   if (m_battleMessage) {
     const QString scope =
@@ -4462,6 +4470,12 @@ void MainWindow::updateKeyboardMouseStatus() {
   if (!m_networkManager->keyboardMouseOnline()) {
     text = QStringLiteral("网络断开");
     color = QStringLiteral("#ff7878");
+  } else if (m_networkManager->controlGate() == NetworkManager::ControlGate::AwaitingStage) {
+    text = QStringLiteral("阶段未知·只读");
+    color = QStringLiteral("#ffad49");
+  } else if (m_networkManager->controlGate() == NetworkManager::ControlGate::Stale) {
+    text = QStringLiteral("阶段过期·只读");
+    color = QStringLiteral("#ffad49");
   } else if (m_networkManager->keyboardMouseLocked()) {
     text = QStringLiteral("控制闭锁");
     color = QStringLiteral("#ffad49");
@@ -4693,6 +4707,9 @@ bool MainWindow::handleKeyboardMouseControlKey(QKeyEvent *event,
   }
 
   if (!available) {
+    if (pressed && m_networkManager && m_networkManager->isKeyboardMouseEnabled() &&
+        m_exchangeHintLoginActive && !m_tacticalMode && !isKeyboardMouseControlBlocked())
+      m_networkManager->checkControlGate(QStringLiteral("KeyboardMouseControl"));
     if (!pressed && keyWasDown) {
       m_keyboardMouseMask &= ~keyMask;
       resetKeyboardMouseControlState(true);
@@ -4950,7 +4967,9 @@ void MainWindow::setupOutpostForwardTimer() {
 
 void MainWindow::scheduleOutpostForward() {
   if (!m_outpostForwardTimer || !m_gameData || !m_networkManager) return;
-  // 任何阶段都转发，机器人端自行判断何时使用
+  // 仅有效阶段允许安排转发。阶段切换或断线时丢弃未到期的任务。
+  if (!m_networkManager->checkControlGate(QStringLiteral("CustomControl")))
+    return;
   if (!m_outpostForwardTimer->isActive()) {
     m_outpostForwardTimer->start();
   }
@@ -4988,7 +5007,12 @@ void MainWindow::flushOutpostForward() {
   payload[9] = static_cast<char>(ts & 0xFF);
 
   // 通过 CustomControl MQTT topic 发送
+#ifdef RM_HAS_MQTT
+  if (!m_networkManager->sendCustomControl(payload))
+    return;
+#else
   m_networkManager->sendData(payload, QHostAddress::LocalHost, 0);
+#endif
 
   qInfo().noquote()
       << QStringLiteral("RM26_OUTPOST_FORWARD enemy=%1 hp=%2/%3 status=%4 destroyed=%5")

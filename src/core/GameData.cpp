@@ -3121,6 +3121,12 @@ void GameData::updateGameState(const robomaster::GameInfo &data) {
                                  data.is_paused());
   notifyPeriodicRewards(previousStage, previousGameTime);
 }
+void GameData::invalidateMqttStage() {
+  // 保留最近一次快照供显示，连接恢复后必须重新收到有效阶段。
+  m_gameStatusTiming = {};
+  refreshDataFreshness();
+}
+
 void GameData::updateGameStatus(const robomaster::GameStatus &data) {
   constexpr auto maxTimeOrScore = std::numeric_limits<quint16>::max();
   const bool hasStage = data.has_current_stage() &&
@@ -3154,9 +3160,15 @@ void GameData::updateGameStatus(const robomaster::GameStatus &data) {
   }
 
   if (hasStage) {
+    // 即便事件循环被阻塞，也要先通知超时，清理超时前尚未发送的输入。
+    if (mqttStageFreshness() == TelemetryTiming::Stale)
+      refreshDataFreshness();
+    const bool changed = m_gameState.lastMqttStage != stage;
     m_gameState.lastMqttStage = stage;
     m_gameStatusTiming.record();
     m_gameState.lastMqttStageUpdateTime = m_gameStatusTiming.receivedAtUtc;
+    if (changed)
+      emit mqttStageChanged();
   }
   if (hasCountdown) {
     m_gameState.lastMqttCountdownSec = static_cast<quint16>(data.stage_countdown_sec());
@@ -4397,7 +4409,7 @@ void GameData::update() {
 }
 
 void GameData::refreshDataFreshness() {
-  const auto game = m_gameStatusTiming.state(kGameStatusTimeoutMs);
+  const auto game = mqttStageFreshness();
   const auto position = m_robotPositionTiming.state(kRobotPositionTimeoutMs);
   const auto health = m_robotHealthTiming.state(kRobotHealthTimeoutMs);
   const auto radar = m_radarTiming.state(kRadarTimeoutMs);

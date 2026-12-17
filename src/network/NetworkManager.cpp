@@ -211,11 +211,14 @@ NetworkManager::NetworkManager(GameData *gameData, QObject *parent)
   connect(&m_keyboardMouseReleaseTimer, &QTimer::timeout, this,
           &NetworkManager::releaseKeyboardMouse);
   if (m_gameData) {
-    connect(m_gameData, &GameData::gameStageChanged, this, [this]() {
-      if (keyboardMouseLocked())
-        discardKeyboardMouseState();
-      emit keyboardMouseStateChanged();
+    m_lastNotifiedGate = controlGate();
+    connect(m_gameData, &GameData::mqttStageChanged, this, [this]() {
+      qInfo().noquote() << QStringLiteral("[GameStatus] current_stage=%1")
+                               .arg(int(*m_gameData->getGameState().lastMqttStage));
+      refreshControlGate();
     });
+    connect(m_gameData, &GameData::dataFreshnessChanged,
+            this, &NetworkManager::refreshControlGate);
   }
 
   // 创建 UDP 套接字，设置 this 为父对象以便自动内存管理
@@ -317,16 +320,11 @@ bool NetworkManager::sendCustomControl(const QByteArray &data) {
     qWarning() << "CustomControl: invalid data length" << data.size();
     return false;
   }
-  if (!isMqttConnected()) {
-    qWarning() << "CustomControl: broker not connected";
-    return false;
-  }
-
   robomaster::CustomControl message;
   message.set_data(data.constData(), static_cast<size_t>(data.size()));
   const QByteArray payload = serializeMessage(message);
   if (payload.isEmpty() ||
-      !m_mqttManager->publish(QStringLiteral("CustomControl"), payload, 1)) {
+      !publishControl(QStringLiteral("CustomControl"), payload)) {
     return false;
   }
   emit dataSent(payload);
@@ -341,6 +339,8 @@ void NetworkManager::sendData(const QByteArray &data,
   Q_UNUSED(port);
   sendCustomControl(data);
 #else
+  if (!checkControlGate(QStringLiteral("CustomControl")))
+    return;
   m_udpSocket->writeDatagram(data, address, port);
   emit dataSent(data);
 #endif
@@ -364,7 +364,9 @@ void NetworkManager::sendData(const QByteArray &data,
 void NetworkManager::sendData(const robomaster::RoboMasterMessage &message,
                               const QHostAddress &address, quint16 port) {
 #ifdef RM_HAS_MQTT
-  if (m_mqttManager && m_mqttManager->isConnected()) {
+  Q_UNUSED(address);
+  Q_UNUSED(port);
+  {
     const QString topic = mqttTopicForMessage(message);
     if (topic.isEmpty()) {
       qWarning() << "NetworkManager: Unsupported official MQTT payload case:"
@@ -390,16 +392,14 @@ void NetworkManager::sendData(const robomaster::RoboMasterMessage &message,
       return;
     }
 
-    m_mqttManager->publish(topic, payload, 1);
-    emit dataSent(payload);
+    if (publishControl(topic, payload))
+      emit dataSent(payload);
     return;
   }
-  Q_UNUSED(address);
-  Q_UNUSED(port);
-  qWarning() << "NetworkManager: MQTT mode enabled but broker not connected, dropping message payload";
-  return;
 #endif
 
+  if (!message.has_client_status() && !checkControlGate(QStringLiteral("RoboMasterMessage")))
+    return;
   // 序列化 Protobuf 消息为字节数组
   QByteArray packet = Protocol::serializePacket(message);
 
@@ -427,6 +427,8 @@ void NetworkManager::sendData(const robomaster::RoboMasterMessage &message,
  * @param type 标记类型（攻击/防守/其他）
  */
 void NetworkManager::sendMapMarking(float x, float y, int type) {
+  if (!checkControlGate(QStringLiteral("MapMarking")))
+    return;
 #ifdef RM_HAS_MQTT
   if (m_mqttManager) {
     qWarning() << "NetworkManager: MapMarking is a legacy UDP-only message and"
@@ -465,6 +467,8 @@ void NetworkManager::sendMapMarking(float x, float y, int type) {
  * @param targetId 目标机器人 ID
  */
 void NetworkManager::sendRobotCommand(int cmdType, int targetId) {
+  if (!checkControlGate(QStringLiteral("RobotCommand")))
+    return;
 #ifdef RM_HAS_MQTT
   if (m_mqttManager) {
     qWarning() << "NetworkManager: RobotCommand is a legacy UDP-only message and"
@@ -495,12 +499,6 @@ void NetworkManager::sendRobotCommand(int cmdType, int targetId) {
 
 void NetworkManager::sendCommonCommand(int cmdType, int param) {
 #ifdef RM_HAS_MQTT
-  if (shouldThrottleCommand(m_lastCommonCommandSentMs, 100)) {
-    qWarning() << "NetworkManager: CommonCommand throttled to <= 10Hz"
-               << "cmdType=" << cmdType << "param=" << param;
-    return;
-  }
-
   robomaster::CommonCommand message;
   message.set_cmd_type(static_cast<uint32_t>(cmdType));
   message.set_param(static_cast<uint32_t>(param));
@@ -512,8 +510,7 @@ void NetworkManager::sendCommonCommand(int cmdType, int param) {
   }
 
   // 如果启用了 MQTT 支持，尝试通过 MQTT 发布；否则记录并丢弃命令
-  if (m_mqttManager && m_mqttManager->isConnected()) {
-    m_mqttManager->publish(QStringLiteral("CommonCommand"), payload, 1);
+  if (publishControl(QStringLiteral("CommonCommand"), payload)) {
     qInfo() << "NetworkManager: Published CommonCommand via MQTT"
             << "cmdType=" << cmdType << "param=" << param
             << "bytes=" << payload.size();
@@ -521,7 +518,6 @@ void NetworkManager::sendCommonCommand(int cmdType, int param) {
     return;
   }
 
-  qWarning() << "NetworkManager: MQTT not connected, dropping CommonCommand cmdType=" << cmdType << " param=" << param;
 #else
   Q_UNUSED(cmdType);
   Q_UNUSED(param);
@@ -542,8 +538,7 @@ void NetworkManager::sendDartCommand(uint32_t targetId, bool open, bool launchCo
     return;
   }
 
-  if (m_mqttManager && m_mqttManager->isConnected()) {
-    m_mqttManager->publish(QStringLiteral("DartCommand"), payload, 1);
+  if (publishControl(QStringLiteral("DartCommand"), payload)) {
     qInfo() << "[DartDebug] NetworkManager: Published DartCommand via MQTT"
             << "targetId=" << targetId << "open=" << open << "launchConfirm=" << launchConfirm
             << "bytes=" << payload.size();
@@ -551,8 +546,6 @@ void NetworkManager::sendDartCommand(uint32_t targetId, bool open, bool launchCo
     return;
   }
 
-  qWarning() << "[DartDebug] NetworkManager: MQTT not connected, dropping DartCommand"
-             << "targetId=" << targetId << "open=" << open << "launchConfirm=" << launchConfirm;
 #else
   Q_UNUSED(targetId);
   Q_UNUSED(open);
@@ -570,9 +563,83 @@ bool NetworkManager::keyboardMouseOnline() const {
 #endif
 }
 
-bool NetworkManager::keyboardMouseLocked() const {
-  return m_gameData && m_gameData->getGameState().lastMqttStage == GameStage::COUNTDOWN;
+NetworkManager::ControlGate NetworkManager::controlGate() const {
+  // 不使用 UDP 阶段、剩余秒数或 UI 的刷新缓存来解锁。
+  if (!m_gameData || !m_gameData->getGameState().lastMqttStage)
+    return ControlGate::AwaitingStage;
+  const auto freshness = m_gameData->mqttStageFreshness();
+  if (freshness == TelemetryTiming::AwaitingData)
+    return ControlGate::AwaitingStage;
+  if (*m_gameData->getGameState().lastMqttStage == GameStage::COUNTDOWN)
+    return ControlGate::Countdown;
+  return freshness == TelemetryTiming::Fresh ? ControlGate::Open : ControlGate::Stale;
 }
+
+static QString gateReason(NetworkManager::ControlGate gate) {
+  using Gate = NetworkManager::ControlGate;
+  switch (gate) {
+  case Gate::Countdown: return QStringLiteral("COUNTDOWN");
+  case Gate::AwaitingStage: return QStringLiteral("STAGE_UNKNOWN");
+  case Gate::Stale: return QStringLiteral("STAGE_STALE");
+  case Gate::Open: return QStringLiteral("OPEN");
+  }
+  return QStringLiteral("STAGE_UNKNOWN");
+}
+
+void NetworkManager::refreshControlGate() {
+  const auto gate = controlGate();
+  if (gate == m_lastNotifiedGate)
+    return;
+  const auto previous = m_lastNotifiedGate;
+  m_lastNotifiedGate = gate;
+  if (gate != ControlGate::Open)
+    discardKeyboardMouseState();
+  QString message;
+  switch (gate) {
+  case ControlGate::Countdown: message = QStringLiteral("五秒倒计时，控制闭锁"); break;
+  case ControlGate::AwaitingStage: message = QStringLiteral("等待比赛阶段，只读"); break;
+  case ControlGate::Stale: message = QStringLiteral("比赛阶段已过期，只读"); break;
+  case ControlGate::Open:
+    message = previous == ControlGate::Countdown
+                  ? QStringLiteral("五秒倒计时结束，解除阶段闭锁")
+                  : QStringLiteral("比赛阶段有效，解除阶段只读");
+    break;
+  }
+  qInfo().noquote() << "[Gate]" << message << gateReason(gate);
+  emit controlGateChanged();
+  emit keyboardMouseStateChanged();
+}
+
+bool NetworkManager::rejectControl(const QString &topic, const QString &reason) {
+  qWarning().noquote() << QStringLiteral("[Gate] time=%1 topic=%2 控制消息已拒绝 reason=%3")
+                              .arg(QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs),
+                                   topic, reason);
+  emit controlRejected(topic, reason);
+  return false;
+}
+
+bool NetworkManager::checkControlGate(const QString &topic) {
+  const auto gate = controlGate();
+  return gate == ControlGate::Open || rejectControl(topic, gateReason(gate));
+}
+
+#ifdef RM_HAS_MQTT
+bool NetworkManager::publishControl(const QString &topic, const QByteArray &payload) {
+  // 所有控制上行只在这里调用 MQTT。先拒发，再限频，不排队、不补发。
+  if (!checkControlGate(topic))
+    return false;
+  if (!isMqttConnected())
+    return rejectControl(topic, QStringLiteral("DISCONNECTED"));
+  if ((topic == "CommonCommand" && shouldThrottleCommand(m_lastCommonCommandSentMs, 100)) ||
+      (topic == "AssemblyCommand" && shouldThrottleCommand(m_lastAssemblyCommandSentMs, 100)) ||
+      (topic == "MapClickInfoNotify" && shouldThrottleCommand(m_lastMapClickInfoSentMs, 500)))
+    return rejectControl(topic, QStringLiteral("RATE_LIMIT"));
+  const bool keyboard = topic == "KeyboardMouseControl";
+  if (!m_mqttManager->publish(topic, payload, keyboard ? 0 : 1, keyboard ? 0 : 1000))
+    return rejectControl(topic, QStringLiteral("PUBLISH_FAILED"));
+  return true;
+}
+#endif
 
 bool NetworkManager::canSendKeyboardMouse() const {
   return m_keyboardMouseEnabled && m_keyboardMouseInputActive &&
@@ -636,6 +703,8 @@ void NetworkManager::releaseKeyboardMouse() {
 bool NetworkManager::sendKeyboardMouseControl(
     int mouseX, int mouseY, int mouseZ, bool leftButtonDown,
     bool rightButtonDown, bool midButtonDown, quint32 keyboardValue) {
+  if (!checkControlGate(QStringLiteral("KeyboardMouseControl")))
+    return false;
   if (!canSendKeyboardMouse() || m_keyboardMouseReleaseTimer.isActive())
     return false;
   if (keyboardMouseWaitMs() > 0) {
@@ -684,7 +753,7 @@ bool NetworkManager::publishKeyboardMouse(
   if (m_mqttManager && m_mqttManager->isConnected()) {
     // QoS 0、非保留消息，避免断线后重传旧动作。
     const bool published =
-        m_mqttManager->publish(QStringLiteral("KeyboardMouseControl"), payload, 0, 0);
+        publishControl(QStringLiteral("KeyboardMouseControl"), payload);
     if (published) {
       m_keyboardMouseLastPublish.start();
       m_keyboardMouseReleaseTimer.stop();
@@ -741,16 +810,10 @@ bool NetworkManager::publishKeyboardMouse(
 #endif
 }
 
-void NetworkManager::sendMapClickInfo(quint32 targetRobotId, float x, float y,
+bool NetworkManager::sendMapClickInfo(quint32 targetRobotId, float x, float y,
                                       int type, int ascii, int enemyId,
                                       bool sendAll) {
 #ifdef RM_HAS_MQTT
-  if (shouldThrottleCommand(m_lastMapClickInfoSentMs, 500)) {
-    qWarning() << "NetworkManager: MapClickInfoNotify throttled to <= 2Hz"
-               << "targetRobotId=" << targetRobotId << "x=" << x << "y=" << y;
-    return;
-  }
-
   robomaster::MapClickInfoNotify notify;
   notify.set_is_send_all((sendAll || targetRobotId == 0) ? 1 : 0);
 
@@ -771,16 +834,14 @@ void NetworkManager::sendMapClickInfo(quint32 targetRobotId, float x, float y,
   const QByteArray payload = serializeMessage(notify);
   if (payload.isEmpty()) {
     qWarning() << "NetworkManager: Failed to serialize MapClickInfoNotify protobuf";
-    return;
+    return false;
   }
 
-  if (m_mqttManager && m_mqttManager->isConnected()) {
-    m_mqttManager->publish(QStringLiteral("MapClickInfoNotify"), payload, 1);
+  if (publishControl(QStringLiteral("MapClickInfoNotify"), payload)) {
     emit dataSent(payload);
-    return;
+    return true;
   }
 
-  qWarning() << "NetworkManager: MQTT not connected, dropping MapClickInfoNotify";
 #else
   Q_UNUSED(targetRobotId);
   Q_UNUSED(x);
@@ -791,20 +852,13 @@ void NetworkManager::sendMapClickInfo(quint32 targetRobotId, float x, float y,
   Q_UNUSED(sendAll);
   qWarning() << "NetworkManager: MQTT not available in this build, dropping MapClickInfoNotify";
 #endif
+  return false;
 }
 
 void NetworkManager::sendAssemblyCommand(int operation, int difficulty) {
 #ifdef RM_HAS_MQTT
   const QString topic = QStringLiteral("AssemblyCommand");
   const QString operationName = assemblyOperationName(operation);
-
-  if (shouldThrottleCommand(m_lastAssemblyCommandSentMs, 100)) {
-    qWarning() << "NetworkManager: AssemblyCommand throttled to <= 10Hz"
-               << "topic=" << topic << "operation=" << operation
-               << "operationName=" << operationName
-               << "difficulty=" << difficulty;
-    return;
-  }
 
   robomaster::AssemblyCommand cmd;
   cmd.set_operation(operation);
@@ -819,12 +873,7 @@ void NetworkManager::sendAssemblyCommand(int operation, int difficulty) {
     return;
   }
 
-  if (m_mqttManager && m_mqttManager->isConnected()) {
-    qInfo() << "NetworkManager: Publishing AssemblyCommand"
-            << "topic=" << topic << "operation=" << operation
-            << "operationName=" << operationName
-            << "difficulty=" << difficulty << "bytes=" << payload.size();
-    m_mqttManager->publish(topic, payload, 1);
+  if (publishControl(topic, payload)) {
     emit dataSent(payload);
     qInfo() << "NetworkManager: AssemblyCommand publish queued"
             << "topic=" << topic << "operation=" << operation
@@ -833,10 +882,6 @@ void NetworkManager::sendAssemblyCommand(int operation, int difficulty) {
     return;
   }
 
-  qWarning() << "NetworkManager: MQTT not connected, dropping AssemblyCommand"
-             << "topic=" << topic << "operation=" << operation
-             << "operationName=" << operationName << "difficulty=" << difficulty
-             << "bytes=" << payload.size();
 #else
   Q_UNUSED(operation);
   Q_UNUSED(difficulty);
@@ -857,14 +902,12 @@ void NetworkManager::sendRobotPerformanceSelection(uint32_t shooter, uint32_t ch
     return;
   }
 
-  if (m_mqttManager && m_mqttManager->isConnected()) {
-    m_mqttManager->publish(QStringLiteral("RobotPerformanceSelectionCommand"), payload, 1);
+  if (publishControl(QStringLiteral("RobotPerformanceSelectionCommand"), payload)) {
     emit dataSent(payload);
     qDebug() << "[NetworkManager] RobotPerformanceSelectionCommand sent:" << shooter << chassis << sentryControl;
     return;
   }
 
-  qWarning() << "NetworkManager: MQTT not connected, dropping RobotPerformanceSelectionCommand";
 #else
   Q_UNUSED(shooter);
   Q_UNUSED(chassis);
@@ -873,7 +916,7 @@ void NetworkManager::sendRobotPerformanceSelection(uint32_t shooter, uint32_t ch
 #endif
 }
 
-void NetworkManager::sendRuneActivate(uint32_t activate) {
+bool NetworkManager::sendRuneActivate(uint32_t activate) {
 #ifdef RM_HAS_MQTT
   robomaster::RuneActivateCommand cmd;
   cmd.set_activate(activate);
@@ -881,21 +924,20 @@ void NetworkManager::sendRuneActivate(uint32_t activate) {
   const QByteArray payload = serializeMessage(cmd);
   if (payload.isEmpty()) {
     qWarning() << "NetworkManager: Failed to serialize RuneActivateCommand protobuf";
-    return;
+    return false;
   }
 
-  if (m_mqttManager && m_mqttManager->isConnected()) {
-    m_mqttManager->publish(QStringLiteral("RuneActivateCommand"), payload, 1);
+  if (publishControl(QStringLiteral("RuneActivateCommand"), payload)) {
     emit dataSent(payload);
     qDebug() << "[NetworkManager] RuneActivateCommand sent:" << activate;
-    return;
+    return true;
   }
 
-  qWarning() << "NetworkManager: MQTT not connected, dropping RuneActivateCommand";
 #else
   Q_UNUSED(activate);
   qWarning() << "NetworkManager: MQTT not available in this build, dropping RuneActivateCommand";
 #endif
+  return false;
 }
 
 /**
@@ -1056,6 +1098,8 @@ void NetworkManager::startMqtt(const QString &brokerUri,
             MqttLogger::instance()->startSession();
           } else {
             discardKeyboardMouseState();
+            if (m_gameData)
+              m_gameData->invalidateMqttStage();
             MqttLogger::instance()->stopSession();
           }
           emit keyboardMouseStateChanged();
