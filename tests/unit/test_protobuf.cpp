@@ -127,6 +127,80 @@ private slots:
     }
   }
 
+  void test2027MapClickWire_data() {
+    QTest::addColumn<bool>("uplink");
+    QTest::newRow("MapClickCmd") << true;
+    QTest::newRow("MapClickInfo") << false;
+  }
+
+  void test2027MapClickWire() {
+    QFETCH(bool, uplink);
+    // 固定线格式，避免编码和解码同时写反 #3 mode 与 #6 type 仍能通过。
+    const auto wire = QByteArray::fromHex(
+        "0800 1207 656b0000000000 1801 3002 3d0000c03f 4500001040");
+    const auto check = [&](auto message) {
+      QVERIFY(message.ParseFromArray(wire.constData(), wire.size()));
+      QVERIFY(message.has_is_send_all());
+      QCOMPARE(message.is_send_all(), 0u);
+      QCOMPARE(QByteArray::fromStdString(message.robot_id()),
+               QByteArray::fromHex("656b0000000000"));
+      QCOMPARE(message.mode(), 1u);
+      QCOMPARE(message.type(), 2u);
+      QCOMPARE(message.map_x(), 1.5f);
+      QCOMPARE(message.map_y(), 2.25f);
+      QVERIFY(!message.has_enemy_id() && !message.has_ascii());
+      QCOMPARE(QByteArray::fromStdString(message.SerializeAsString()), wire);
+
+      message.Clear();
+      message.set_is_send_all(1);
+      message.set_mode(2);
+      message.set_enemy_id(107);
+      message.set_type(1);
+      QCOMPARE(QByteArray::fromStdString(message.SerializeAsString()),
+               QByteArray::fromHex("0801 1802 206b 3001"));
+      QVERIFY(!message.ParseFromArray(wire.constData(), wire.size() - 1));
+    };
+    if (uplink)
+      check(robomaster::MapClickCmd{});
+    else
+      check(robomaster::MapClickInfo{});
+  }
+
+  void test2027RadarNestedWire() {
+    // 外层 #1 为八条子消息。第一条显式 0，最后一条缺省。
+    const auto wire = QByteArray::fromHex(
+        "0a07 0864 10c801 1800 0a021801 0a021802 0a00 0a00 0a00 0a00 0a00");
+    robomaster::RadarInfoToClient radar;
+    QVERIFY(radar.ParseFromArray(wire.constData(), wire.size()));
+    QCOMPARE(radar.robot_info_size(), 8);
+    QCOMPARE(radar.robot_info(0).target_pos_x(), 100u);
+    QCOMPARE(radar.robot_info(0).target_pos_y(), 200u);
+    for (int i = 0; i < 3; ++i) {
+      QVERIFY(radar.robot_info(i).has_is_high_light());
+      QCOMPARE(radar.robot_info(i).is_high_light(), unsigned(i));
+    }
+    QVERIFY(!radar.robot_info(7).has_is_high_light());
+    QCOMPARE(QByteArray::fromStdString(radar.SerializeAsString()), wire);
+    QVERIFY(!radar.ParseFromArray(wire.constData(), wire.size() - 1));
+  }
+
+  void test2027SignedCountdownAndAssemblyTimers() {
+    robomaster::GameStatus status;
+    const auto wire = QByteArray::fromHex("2803 30 ffffffffffffffffff01");
+    QVERIFY(status.ParseFromArray(wire.constData(), wire.size()));
+    QCOMPARE(status.current_stage(), 3u);
+    QCOMPARE(status.stage_countdown_sec(), -1);
+    QCOMPARE(QByteArray::fromStdString(status.SerializeAsString()), wire);
+
+    robomaster::TechCoreMotionStateSync core;
+    const auto timers = QByteArray::fromHex("389601 4000");
+    QVERIFY(core.ParseFromArray(timers.constData(), timers.size()));
+    QCOMPARE(core.remain_time_all(), 150u);
+    QVERIFY(core.has_remain_time_step());
+    QCOMPARE(core.remain_time_step(), 0u);
+    QCOMPARE(QByteArray::fromStdString(core.SerializeAsString()), timers);
+  }
+
   void test2027KeyboardMouseKeepsExplicitFalse() {
     robomaster::KeyboardMouseControl control;
     QVERIFY(!control.has_left_button_down());

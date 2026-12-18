@@ -173,6 +173,95 @@ private slots:
     QCOMPARE(sent.count(), 0);
   }
 
+  void testCountdownEverySecondUntilConfirmedBattle() {
+    GameData game;
+    Network network(&game);
+    QSignalSpy denied(&network, &Network::controlRejected);
+    QSignalSpy sent(&network, &Network::dataSent);
+    robomaster::GameStatus status;
+    status.set_current_stage(4);
+    game.updateGameStatus(status);
+    QCOMPARE(network.controlGate(), Network::ControlGate::Open);
+
+    status.set_current_stage(3);
+    for (int seconds = 5; seconds >= 0; --seconds) {
+      status.set_stage_countdown_sec(seconds);
+      game.updateGameStatus(status);
+      QCOMPARE(game.getGameState().gameTime, seconds);
+      QCOMPARE(network.controlGate(), Network::ControlGate::Countdown);
+      network.sendCommonCommand(3, seconds);
+      QCOMPARE(denied.size(), 6 - seconds);
+      QCOMPARE(denied.last().first().toString(), QStringLiteral("CommonCommand"));
+      QCOMPARE(denied.last().last().toString(), QStringLiteral("COUNTDOWN"));
+    }
+
+    const auto lastValid = game.getGameState().lastMqttStageUpdateTime;
+    status.clear_current_stage();
+    status.set_is_paused(false);
+    game.updateGameStatus(status);
+    QCOMPARE(network.controlGate(), Network::ControlGate::Countdown);
+    status.set_current_stage(99);
+    game.updateGameStatus(status);
+    QCOMPARE(game.getGameState().lastMqttStageUpdateTime, lastValid);
+    QCOMPARE(network.controlGate(), Network::ControlGate::Countdown);
+    status.set_current_stage(4);
+    game.updateGameStatus(status);
+    QCOMPARE(network.controlGate(), Network::ControlGate::Open);
+    QCOMPARE(sent.count(), 0);
+  }
+
+  void testKeyboardReadOnlyAcrossSessionsOnLocalBroker() {
+    const int port = qEnvironmentVariableIntValue("RM_TEST_MQTT_PORT");
+    if (!port) QSKIP("Set RM_TEST_MQTT_PORT to an isolated local test broker");
+    const auto uri = QStringLiteral("tcp://127.0.0.1:%1").arg(port);
+    MqttManager observer;
+    QSignalSpy frames(&observer, &MqttManager::messageReceived);
+    observer.connectToBrokerAsync(uri, "readonly-observer", {"KeyboardMouseControl"});
+    QTRY_VERIFY(observer.isConnected());
+
+    // 上一次会话退出时仍为开启状态，新会话仍需重新确认。
+    for (int session = 0; session < 2; ++session) {
+      GameData game;
+      Network network(&game);
+      network.startMqtt(uri, QStringLiteral("readonly-client-%1").arg(session));
+      QTRY_VERIFY(network.isMqttConnected());
+      robomaster::GameStatus battle;
+      battle.set_current_stage(4);
+      game.updateGameStatus(battle);
+      QCOMPARE(network.controlGate(), Network::ControlGate::Open);
+      network.setKeyboardMouseInputActive(true);
+      QVERIFY(!network.isKeyboardMouseEnabled());
+      const auto press = [&]() {
+        return network.sendKeyboardMouseControl(7, -2, 1, true, false, false, 1);
+      };
+      QVERIFY(!press());
+      network.setKeyboardMouseInputActive(false);
+      network.setKeyboardMouseInputActive(true);
+      QVERIFY(!press());
+      QTest::qWait(100);
+      QCOMPARE(frames.size(), 0);
+
+      network.setKeyboardMouseEnabled(true);
+      QVERIFY(press());
+      QTRY_COMPARE(frames.size(), 1);
+      robomaster::KeyboardMouseControl down;
+      QVERIFY(down.ParseFromString(frames.takeFirst().last().toByteArray().toStdString()));
+      QCOMPARE(down.keyboard_value(), 1u);
+      QVERIFY(down.left_button_down());
+      network.setKeyboardMouseEnabled(false);
+      QVERIFY(!press());
+      QTRY_COMPARE(frames.size(), 1);
+      // 关开关时允许一帧显式全零释放，不能缺字段或残留按键。
+      QCOMPARE(frames.takeFirst().last().toByteArray(),
+               QByteArray::fromHex("0800 1000 1800 2000 2800 3000 3800"));
+      network.setKeyboardMouseEnabled(true);
+      QTest::qWait(100);
+      QCOMPARE(frames.size(), 0);
+      network.stopMqtt();
+    }
+    observer.disconnect();
+  }
+
   void testControlGateAllRoutes() {
     GameData game;
     Network network(&game);

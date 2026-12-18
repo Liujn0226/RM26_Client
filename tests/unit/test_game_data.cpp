@@ -4,6 +4,7 @@
 #include "network/Protocol.h"
 #include "robomaster.pb.h"
 #include <QtTest>
+#include <limits>
 
 namespace {
 
@@ -216,6 +217,43 @@ private slots:
   }
 
 #ifdef RM_HAS_MQTT
+  void testBlueFieldControlSnapshotEventSequence() {
+    GameData game;
+    game.setMyRobotId(101);
+    RM::NetworkManager network(&game);
+    QSignalSpy changes(&game, &GameData::fieldControlChanged);
+    const auto receive = [&](const QString &topic, const QByteArray &hex) {
+      const auto wire = QByteArray::fromHex(hex);
+      return QMetaObject::invokeMethod(&network, "processMqttMessage",
+                                       Qt::DirectConnection, Q_ARG(QString, topic),
+                                       Q_ARG(QByteArray, wire));
+    };
+    // 蓝方的 #3 是 B 基地，#8 是 R 基地。两个值故意设成不同。
+    QVERIFY(receive("GlobalUnitStatus", "1801 2802 4002 5004"));
+    QCOMPARE(game.blueBaseControlText(), QStringLiteral("蓝方完全控制"));
+    QCOMPARE(game.redBaseControlText(), QStringLiteral("蓝方临时控制"));
+    QCOMPARE(game.redOutpostControlText(), QStringLiteral("蓝方临时控制"));
+    QCOMPARE(game.blueOutpostControlText(), QStringLiteral("红方完全控制"));
+    QCOMPARE(changes.count(), 1);
+
+    // 同一个数字 2，在事件 5 的字符串参数中指红方完全占领 R 前哨。
+    QVERIFY(receive("Event", "0805 1201 32"));
+    QCOMPARE(game.redOutpostControlText(), QStringLiteral("红方完全控制"));
+    QCOMPARE(changes.count(), 2);
+    QVERIFY(receive("Event", "0805 1201 39")); // 无效参数 9
+    QVERIFY(receive("GlobalUnitStatus", "7801 800102")); // 仅累计控制度
+    QVERIFY(receive("GlobalUnitStatus", "2800 5005")); // 两个非法前哨状态
+    QCOMPARE(changes.count(), 2);
+    QCOMPARE(game.redOutpostControlText(), QStringLiteral("红方完全控制"));
+
+    QVERIFY(receive("GlobalUnitStatus", "2802"));
+    QCOMPARE(changes.count(), 3);
+    QCOMPARE(game.redOutpostControlText(), QStringLiteral("蓝方临时控制"));
+    QCOMPARE(game.blueOutpostControlText(), QStringLiteral("红方完全控制"));
+    QCOMPARE(game.blueBaseControlText(), QStringLiteral("蓝方完全控制"));
+    QCOMPARE(game.redBaseControlText(), QStringLiteral("蓝方临时控制"));
+  }
+
   void testMqttGameStatusMergesOnlyValidPresentFields() {
     GameData gameData;
     RM::NetworkManager networkManager(&gameData);
@@ -579,6 +617,116 @@ private slots:
     statusMsg.set_hp(65535);
     gameData.updateRobotData(statusMsg);
     QCOMPARE(robot->currentHP, 65535);
+  }
+
+  void testRadarHighlightPartialUpdatesAndRecovery() {
+    GameData game;
+    game.setCurrentRobotId(101);
+    robomaster::RadarInfoToClient radar;
+    for (int i = 0; i < 8; ++i)
+      radar.add_robot_info();
+    auto *entry = radar.mutable_robot_info(3); // 蓝方视角，敌方 7 号
+    entry->set_target_pos_x(125);
+    entry->set_target_pos_y(250);
+    entry->set_is_high_light(2);
+    game.updateRadarInfo(radar);
+    const auto *robot = game.getRobotById(7);
+    QVERIFY(robot);
+    QCOMPARE(robot->isHighLight, 2);
+    const auto initial = game.radarTiming().elapsed;
+    QVERIFY(initial.isValid());
+
+    entry->Clear();
+    entry->set_is_high_light(3);
+    entry->set_target_pos_x(999); // 坐标不完整，标识也无效
+    game.updateRadarInfo(radar);
+    QVERIFY(game.radarTiming().elapsed == initial);
+    QCOMPARE(robot->posX, 1.25f);
+    QCOMPARE(robot->isHighLight, 2);
+
+    entry->clear_is_high_light();
+    entry->set_target_pos_x(300);
+    entry->set_target_pos_y(450);
+    game.updateRadarInfo(radar);
+    QCOMPARE(robot->isHighLight, 2); // 缺省不清除离线标识
+    const auto positionTime = robot->coordinateFreshness.elapsed;
+    entry->Clear();
+    for (unsigned value : {1u, 0u}) {
+      entry->set_is_high_light(value);
+      game.updateRadarInfo(radar);
+      QCOMPARE(robot->isHighLight, value);
+      QCOMPARE(robot->posX, 3.0f);
+      QCOMPARE(robot->posY, 4.5f);
+      QVERIFY(robot->coordinateFreshness.elapsed == positionTime);
+    }
+    radar.add_robot_info();
+    radar.mutable_robot_info(3)->set_is_high_light(2);
+    const auto lastValid = game.radarTiming().elapsed;
+    game.updateRadarInfo(radar);
+    QCOMPARE(robot->isHighLight, 0);
+    QVERIFY(game.radarTiming().elapsed == lastValid);
+  }
+
+  void testTelemetryExpiryAndIndependentRecovery() {
+    GameData game;
+    game.setMyRobotId(1);
+    auto states = [&]() {
+      return QList<int>{game.gameStatusFreshness(), game.robotPositionFreshness(),
+                        game.robotHealthFreshness(), game.radarFreshness()};
+    };
+    constexpr int waiting = TelemetryTiming::AwaitingData;
+    constexpr int fresh = TelemetryTiming::Fresh;
+    constexpr int stale = TelemetryTiming::Stale;
+    QCOMPARE(states(), QList<int>({waiting, waiting, waiting, waiting}));
+
+    robomaster::GameStatus stage;
+    stage.set_current_stage(4);
+    robomaster::RobotPosition position;
+    position.set_robot_id(1);
+    position.set_x(0);
+    position.set_y(0);
+    robomaster::GlobalUnitStatus health;
+    robomaster::RadarInfoToClient radar;
+    for (int i = 0; i < 8; ++i) {
+      health.add_robot_health(100 + i);
+      radar.add_robot_info()->set_is_high_light(0);
+    }
+    game.updateGameStatus(stage);
+    game.updateRobotPosition(position);
+    game.updateGlobalUnitStatus(health);
+    game.updateRadarInfo(radar);
+    QCOMPARE(states(), QList<int>({fresh, fresh, fresh, fresh}));
+    // 同时停发。1.5 秒的三类先过期，3 秒的血量仍有效。
+    QTRY_COMPARE_WITH_TIMEOUT(states(), QList<int>({stale, stale, fresh, stale}), 2500);
+    QVERIFY(game.robotPositionTiming().ageMs() >= GameData::kRobotPositionTimeoutMs);
+    QVERIFY(game.radarTiming().ageMs() >= GameData::kRadarTimeoutMs);
+    QTRY_COMPARE_WITH_TIMEOUT(states(), QList<int>({stale, stale, stale, stale}), 2500);
+    QVERIFY(game.robotHealthTiming().ageMs() >= GameData::kRobotHealthTimeoutMs);
+
+    // 过期后无效数据不能复活任何一类，合法的显式零可以。
+    robomaster::GameStatus invalidStage;
+    invalidStage.set_current_stage(99);
+    game.updateGameStatus(invalidStage);
+    auto invalidPosition = position;
+    invalidPosition.set_y(std::numeric_limits<float>::quiet_NaN());
+    game.updateRobotPosition(invalidPosition);
+    auto invalidHealth = health;
+    invalidHealth.add_robot_health(999);
+    game.updateGlobalUnitStatus(invalidHealth);
+    auto invalidRadar = radar;
+    for (auto &entry : *invalidRadar.mutable_robot_info())
+      entry.set_is_high_light(3);
+    game.updateRadarInfo(invalidRadar);
+    QCOMPARE(states(), QList<int>({stale, stale, stale, stale}));
+
+    game.updateRadarInfo(radar);
+    QCOMPARE(states(), QList<int>({stale, stale, stale, fresh}));
+    game.updateRobotPosition(position);
+    QCOMPARE(states(), QList<int>({stale, fresh, stale, fresh}));
+    game.updateGlobalUnitStatus(health);
+    QCOMPARE(states(), QList<int>({stale, fresh, fresh, fresh}));
+    game.updateGameStatus(stage);
+    QCOMPARE(states(), QList<int>({fresh, fresh, fresh, fresh}));
   }
 
   void testRadarInfoUsesEnemyThenAllyOrder() {
