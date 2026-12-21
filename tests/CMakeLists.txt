@@ -135,6 +135,10 @@ target_link_libraries(test_log_file_naming PRIVATE Qt6::Core Qt6::Test RoboMaste
 rm26_add_qt_test(TestLogFileNaming test_log_file_naming)
 
 # UDP 图传数据报头日志测试
+add_executable(test_video_background_widget unit/test_video_background_widget.cpp)
+target_link_libraries(test_video_background_widget PRIVATE Qt6::Widgets Qt6::Test Qt6::Network RoboMasterClientLib)
+rm26_add_qt_test(TestVideoBackgroundWidget test_video_background_widget)
+
 add_executable(test_video_datagram_logger unit/test_video_datagram_logger.cpp)
 target_link_libraries(test_video_datagram_logger PRIVATE Qt6::Core Qt6::Test RoboMasterClientLib)
 rm26_add_qt_test(TestVideoDatagramLogger test_video_datagram_logger)

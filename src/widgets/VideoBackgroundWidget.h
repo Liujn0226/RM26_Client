@@ -2,6 +2,7 @@
 #define VIDEOBACKGROUNDWIDGET_H
 
 #include <QImage>
+#include <atomic>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QPainter>
@@ -67,8 +68,7 @@ public:
     return m_presentedFrameCount;
   }
   quint64 droppedFrameCount() const {
-    QMutexLocker locker(&m_imageMutex);
-    return m_droppedFrameCount;
+    return m_droppedFrameCount.load();
   }
   double presentedFps() const {
     QMutexLocker locker(&m_imageMutex);
@@ -125,6 +125,17 @@ private slots:
                             qint64 decodeStartMs, qint64 decodeDoneMs);
 
 private:
+  // 生产者只碰这把短锁和一个待显示帧，缩放、绘制均在 GUI 线程执行。
+  struct IncomingFrame {
+    quint16 id = 0;
+    QImage image;
+    qint64 received = 0, first = 0, last = 0;
+    qint64 assembleStart = 0, assembleDone = 0, decodeStart = 0, decodeDone = 0;
+  };
+  QMutex m_inboxMutex;
+  IncomingFrame m_inbox;
+  bool m_wakeQueued = false;
+  void adoptLatestFrame();
   void generateNoise();
   void drawInterference(QPainter &painter);
   void drawGrid(QPainter &painter);
@@ -151,6 +162,7 @@ private:
   qint64 m_lastPresentedFrameMs;
   qint64 m_lastRenderCompleteMs;
   qint64 m_lastRenderStallLogMs;
+  quint64 m_lastLoggedDrops = 0;
   qint64 m_pendingAssembledFrameMs;
   qint64 m_pendingPacketMs;
   qint64 m_pendingFirstPacketMs;
@@ -162,7 +174,7 @@ private:
   quint32 m_presentedFramesInLastSecond;
   double m_lastPresentedFps;
   quint64 m_presentedFrameCount;
-  quint64 m_droppedFrameCount;
+  std::atomic<quint64> m_droppedFrameCount;
   quint64 m_paintFrameCount;
   bool m_framePending;
   quint16 m_pendingFrameId;

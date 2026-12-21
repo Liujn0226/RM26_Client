@@ -6,6 +6,7 @@
 #include <QPainter>
 #include <QRandomGenerator>
 #include <QThread>
+#include <utility>
 #include <QUrl>
 #include <chrono>
 #ifdef RM_HAS_WEBENGINE
@@ -77,8 +78,9 @@ VideoBackgroundWidget::VideoBackgroundWidget(QWidget *parent)
   m_videoReceiver->moveToThread(m_videoThread);
   connect(m_videoThread, &QThread::finished, m_videoReceiver,
           &QObject::deleteLater);
+  // 直接回调只写线程安全的收件区，绝不在视频线程调用 QWidget 绘制接口。
   connect(m_videoReceiver, &VideoReceiver::imageReceivedTimed, this,
-          &VideoBackgroundWidget::onTimedImageReceived, Qt::QueuedConnection);
+          &VideoBackgroundWidget::onTimedImageReceived, Qt::DirectConnection);
   m_videoThread->start(QThread::HighPriority);
 
   generateNoise();
@@ -135,6 +137,8 @@ void VideoBackgroundWidget::setCurrentRobotId(int robotId) {
 }
 
 void VideoBackgroundWidget::playUrl(const QString &url) {
+  if (m_isPlaying)
+    stopVideo();
 #ifdef RM_HAS_WEBENGINE
   if (m_webView) {
     m_webView->setVisible(false);
@@ -177,6 +181,11 @@ void VideoBackgroundWidget::stopVideo() {
   }
   m_isPlaying = false;
   {
+    QMutexLocker lock(&m_inboxMutex);
+    m_inbox = {};
+    // 已排队的通知不携带图片，留给它自己复位 m_wakeQueued。
+  }
+  {
     QMutexLocker locker(&m_imageMutex);
     m_currentFrame = QImage(); // 清空当前帧
     m_scaledFrame = QImage();
@@ -212,40 +221,63 @@ void VideoBackgroundWidget::onTimedImageReceived(
     quint16 frameId, const QImage &image, qint64 firstPacketMs,
     qint64 lastPacketMs, qint64 assembleStartMs, qint64 assembleDoneMs,
     qint64 decodeStartMs, qint64 decodeDoneMs) {
-  const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+  if (image.isNull())
+    return;
   {
-    QMutexLocker locker(&m_imageMutex);
-    m_lastReceivedFrameMs = nowMs;
-    m_pendingFrameId = frameId;
-    m_pendingAssembledFrameMs = assembleDoneMs;
-    m_pendingPacketMs = lastPacketMs;
-    m_pendingFirstPacketMs = firstPacketMs;
-    m_pendingLastPacketMs = lastPacketMs;
-    m_pendingAssembleStartMs = assembleStartMs;
-    m_pendingDecodeStartMs = decodeStartMs;
-    m_pendingDecodeDoneMs = decodeDoneMs;
-    if (m_framePending) {
+    QMutexLocker lock(&m_inboxMutex);
+    if (!m_inbox.image.isNull())
       ++m_droppedFrameCount;
-      if (nowMs - m_lastRenderStallLogMs >= 1000) {
-        qWarning().noquote()
-            << QStringLiteral(
-                   "RM26_VIDEO_STALL %1 stage=render_backlog duration_ms=%2 "
-                   "frame_id=%3 dropped_frames=%4 last_render_complete_ms=%5")
-                   .arg(runtimeLogFields())
-                   .arg(m_lastRenderCompleteMs > 0
-                            ? nowMs - m_lastRenderCompleteMs
-                            : 0)
-                   .arg(frameId)
-                   .arg(m_droppedFrameCount)
-                   .arg(m_lastRenderCompleteMs);
-        m_lastRenderStallLogMs = nowMs;
-      }
-    }
-    m_currentFrame = image;
-    m_scaledFrameTargetSize = QSize();
-    m_framePending = true;
+    m_inbox = {frameId, image, QDateTime::currentMSecsSinceEpoch(),
+               firstPacketMs, lastPacketMs, assembleStartMs, assembleDoneMs,
+               decodeStartMs, decodeDoneMs};
+    if (m_wakeQueued)
+      return;
+    m_wakeQueued = true;
   }
-  schedulePresent(nowMs);
+  // 一个无图片的通知唤醒 GUI。即使通知已处理，绘制前到达的新帧仍可替换旧帧。
+  QMetaObject::invokeMethod(this, [this]() {
+    {
+      QMutexLocker lock(&m_inboxMutex);
+      m_wakeQueued = false;
+      if (m_inbox.image.isNull())
+        return;
+    }
+    schedulePresent(QDateTime::currentMSecsSinceEpoch());
+  }, Qt::QueuedConnection);
+}
+
+void VideoBackgroundWidget::adoptLatestFrame() {
+  IncomingFrame next;
+  {
+    QMutexLocker lock(&m_inboxMutex);
+    if (m_inbox.image.isNull())
+      return;
+    next = std::move(m_inbox);
+    m_inbox = {};
+  }
+  QMutexLocker lock(&m_imageMutex);
+  if (m_framePending)
+    ++m_droppedFrameCount;
+  m_currentFrame = std::move(next.image);
+  m_scaledFrameTargetSize = QSize();
+  m_framePending = true;
+  m_lastReceivedFrameMs = next.received;
+  m_pendingFrameId = next.id;
+  m_pendingAssembledFrameMs = next.assembleDone;
+  m_pendingPacketMs = next.last;
+  m_pendingFirstPacketMs = next.first;
+  m_pendingLastPacketMs = next.last;
+  m_pendingAssembleStartMs = next.assembleStart;
+  m_pendingDecodeStartMs = next.decodeStart;
+  m_pendingDecodeDoneMs = next.decodeDone;
+  const auto dropped = m_droppedFrameCount.load();
+  if (dropped != m_lastLoggedDrops && next.received - m_lastRenderStallLogMs >= 1000) {
+    m_lastLoggedDrops = dropped;
+    m_lastRenderStallLogMs = next.received;
+    qWarning().noquote() << QStringLiteral(
+        "RM26_VIDEO_STALL %1 stage=render_backlog frame_id=%2 dropped_frames=%3")
+        .arg(runtimeLogFields()).arg(next.id).arg(dropped);
+  }
 }
 
 void VideoBackgroundWidget::resizeEvent(QResizeEvent *event) {
@@ -263,6 +295,7 @@ void VideoBackgroundWidget::resizeEvent(QResizeEvent *event) {
 
 void VideoBackgroundWidget::paintEvent(QPaintEvent *event) {
   Q_UNUSED(event);
+  adoptLatestFrame();
   QPainter painter(this);
 
   QImage scaledFrame;
@@ -362,7 +395,7 @@ void VideoBackgroundWidget::paintEvent(QPaintEvent *event) {
               .arg(firstPacketMs > 0 ? paintDoneMs - firstPacketMs : -1)
               .arg(lastPacketMs > 0 ? paintDoneMs - lastPacketMs : -1)
               .arg(m_paintFrameCount)
-              .arg(m_droppedFrameCount)
+              .arg(m_droppedFrameCount.load())
               .arg(assembleDoneMs > 0 ? paintDoneMs - assembleDoneMs : -1);
     }
     if (!renderTimingLog.isEmpty()
