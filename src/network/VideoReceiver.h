@@ -4,7 +4,7 @@
  * @brief 视频流接收器 - UDP 视频帧重组模块（官方协议）
  * @details 本文件定义了视频流接收和重组的核心类。
  *
- *          根据 **RoboMaster 2026 机甲大师高校系列赛通信协议 V1.0.0**：
+ *          根据 **RoboMaster 2027 机甲大师高校系列赛通信协议 V1.0.0**：
  *          自定义客户端可通过 UDP 监听 3334 端口获取图传码流数据。
  *          编码格式为 HEVC (H.265)，每个 UDP 包的码流数据前 8 个字节固定为：
  *          - 帧编号（递增）：2 byte
@@ -45,7 +45,7 @@
 #include <QMap>       // Qt 映射容器，用于存储分片数据
 #include <QMutex>     // Qt 互斥锁，保护多线程访问
 #include <QObject>    // Qt 基础对象类
-#include <QSet>       // Qt 集合容器，用于已组装帧ID去重
+#include <QTimer>
 #include <QString>
 #include <QUdpSocket> // Qt UDP 套接字类
 #include "VideoDatagramLogger.h"
@@ -73,6 +73,13 @@ constexpr quint16 VIDEO_UDP_PORT = 3334;
 
 /// 视频包头长度（FrameID + SliceID + TotalBytes）
 constexpr int VIDEO_HEADER_SIZE = 8;
+constexpr int VIDEO_PACKET_LIMIT = 1400;
+
+// 本地资源保护参数，按实际码流调整。分片不要求每片都正好 1392 字节。
+constexpr quint32 VIDEO_FRAME_LIMIT = 4 * 1024 * 1024;
+constexpr int VIDEO_SLICE_LIMIT = 4096;
+constexpr int VIDEO_PENDING_LIMIT = 32;
+constexpr int VIDEO_TIMEOUT_MS = 500;
 
 // --- 数据结构定义 ---
 
@@ -80,21 +87,21 @@ constexpr int VIDEO_HEADER_SIZE = 8;
  * @struct VideoFrame
  * @brief 视频帧结构体
  * @details 用于存储一帧视频的所有相关信息，包括多个分片。
- *          由于 UDP 包大小限制（MTU 约 1500 字节），一帧 HEVC 数据
+ *          由于图传单包上限为 1400 字节，一帧 HEVC 数据
  *          会被分割成多个 Chunk 发送。
  *
  *          分片重组示例：
  *          Frame[100] = Chunk[0] + Chunk[1] + Chunk[2] + ... + Chunk[N]
  *
- *          重组条件：receivedBytes >= totalBytes
+ *          重组条件：receivedBytes == totalBytes 且分片从 0 连续
  */
 struct VideoFrame {
   quint16 frameId = 0;              ///< 帧 ID，用于标识和排序
-  quint32 totalBytes = 0;           ///< 该帧的总字节数（来自包头，可能被截断调整）
+  quint32 totalBytes = 0;           ///< 该帧的总字节数（来自包头）
   quint32 originalTotalBytes = 0;   ///< 未截断前的原始 totalBytes，0 表示无截断
   quint32 receivedBytes = 0;        ///< 当前已接收的字节数
   QMap<quint16, QByteArray> chunks; ///< 分片映射，Key = Slice ID，Value = 数据
-  qint64 timestamp = 0;             ///< 本地接收时间戳（毫秒）
+  qint64 timestamp = 0;             ///< 首片单调时间，仅用于超时判断（毫秒）
   qint64 firstPacketMs = 0;         ///< 该帧首个分片到达本机的时间戳（毫秒）
   qint64 lastPacketMs = 0;          ///< 该帧最后一个分片到达本机的时间戳（毫秒）
   quint32 duplicateSliceCount = 0;  ///< 重复分片数量
@@ -104,6 +111,7 @@ struct VideoFrame {
 struct AssembledVideoFrame {
   bool valid = false;
   quint16 frameId = 0;
+  quint16 missingBefore = 0;
   QByteArray data;
   qint64 firstPacketMs = 0;
   qint64 lastPacketMs = 0;
@@ -116,7 +124,7 @@ struct AssembledVideoFrame {
 /**
  * @class VideoReceiver
  * @brief UDP 视频流接收器（官方协议版本）
- * @details 按照 RoboMaster 2026 官方协议接收和重组 HEVC 视频分片。
+ * @details 按照 RoboMaster 2027 官方协议接收和重组 HEVC 视频分片。
  *
  *          主要功能：
  *          1. 监听 UDP 端口 3334 接收视频分片
@@ -239,7 +247,10 @@ private:
   QMap<quint16, VideoFrame> m_pendingFrames; ///< 待重组帧缓冲区，Key = FrameID
   QMutex m_mutex;                            ///< 互斥锁，保护帧缓冲区
   quint16 m_lastFrameId;                     ///< 上一帧 ID，用于乱序检测
-  QSet<quint16> m_assembledFrameIds;         ///< 已组装帧ID集合，用于阻止迟到分片创建幻影条目
+  bool m_haveLastFrame = false; // 0 也是有效帧号
+  qint64 m_lastCompleteMonoMs = 0;
+  QTimer *m_cleanupTimer = nullptr;
+  void resetAssembly();
 
   // ---------------------------------------------------------------------------
   // 统计相关变量

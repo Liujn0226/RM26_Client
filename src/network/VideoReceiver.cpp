@@ -2,7 +2,7 @@
 /**
  * @file VideoReceiver.cpp
  * @brief 视频流接收器实现文件（官方协议版本）
- * @details 本文件实现了 VideoReceiver 类，按照 RoboMaster 2026 官方协议
+ * @details 本文件实现了 VideoReceiver 类，按照 RoboMaster 2027 官方协议
  *          解析 UDP 视频分片并重组为完整帧。
  *
  *          官方协议规定的 UDP 包格式（无 SOF/CRC）：
@@ -38,6 +38,7 @@ extern "C" {
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <utility>
 
 namespace RM {
 namespace {
@@ -164,6 +165,11 @@ VideoReceiver::VideoReceiver(QObject *parent)
   connect(m_udpSocket, &QUdpSocket::readyRead, this,
           &VideoReceiver::onReadyRead);
 
+  // 定时器随接收器移动到视频线程。即使最后一片丢失后再也没有包，也能清理。
+  m_cleanupTimer = new QTimer(this);
+  m_cleanupTimer->setInterval(50);
+  connect(m_cleanupTimer, &QTimer::timeout, this, &VideoReceiver::cleanupOldFrames);
+
   // 初始化 HEVC 解码器
   if (!m_hevcDecoder->initialize()) {
     qWarning() << "VideoReceiver: HEVC 解码器初始化失败";
@@ -204,6 +210,8 @@ bool VideoReceiver::startListening(quint16 port) {
     return false;
   }
 
+  if (m_listening.load())
+    stopListening();
   if (m_udpSocket->state() != QAbstractSocket::UnconnectedState ||
       m_udpSocket->localPort() != 0) {
     qInfo() << "VideoReceiver: closing stale UDP socket before rebinding"
@@ -224,6 +232,7 @@ bool VideoReceiver::startListening(quint16 port) {
                                  receiveBufferBytes);
     m_listening.store(true, std::memory_order_relaxed);
     m_listeningPort.store(m_udpSocket->localPort(), std::memory_order_relaxed);
+    m_cleanupTimer->start();
     m_datagramLogger.startSession(m_udpSocket->localPort());
     qDebug() << "VideoReceiver: 正在监听端口" << port << "(官方协议格式)";
     return true;
@@ -241,6 +250,8 @@ bool VideoReceiver::startListening(quint16 port) {
  * @brief 停止监听
  */
 void VideoReceiver::stopListening() {
+  m_cleanupTimer->stop();
+  resetAssembly();
   m_datagramLogger.stopSession();
   if (m_udpSocket->isOpen()) {
     m_udpSocket->close();
@@ -250,17 +261,41 @@ void VideoReceiver::stopListening() {
   m_listeningPort.store(0, std::memory_order_relaxed);
 }
 
+void VideoReceiver::resetAssembly() {
+  QMutexLocker locker(&m_mutex);
+  m_pendingFrames.clear();
+  m_completedFrameQueue.clear();
+  m_haveLastFrame = false;
+  m_lastCompleteMonoMs = 0;
+  m_lastFrameId = 0;
+  m_transportDiscontinuityStreak.store(0);
+  m_waitingForKeyframeRecovery.store(false);
+}
+
 // --- 数据接收处理 ---
 
 /**
  * @brief UDP 数据就绪处理
  */
 void VideoReceiver::onReadyRead() {
-  while (m_udpSocket->hasPendingDatagrams()) {
+  // 单次处理有界。只限制每轮工作量，不从已组装队列中任意丢 HEVC 参考帧。
+  int budget = 256;
+  while (budget-- > 0 && m_udpSocket->hasPendingDatagrams()) {
     // 读取数据报
     QByteArray datagram;
-    datagram.resize(m_udpSocket->pendingDatagramSize());
-    m_udpSocket->readDatagram(datagram.data(), datagram.size());
+    const qint64 size = m_udpSocket->pendingDatagramSize();
+    if (size < 0)
+      break;
+    if (size <= VIDEO_HEADER_SIZE || size > VIDEO_PACKET_LIMIT) {
+      char discard;
+      if (m_udpSocket->readDatagram(&discard, 1) < 0)
+        break;
+      continue;
+    }
+    datagram.resize(size);
+    if (m_udpSocket->readDatagram(datagram.data(), size) != size)
+      break;
+    const qint64 packetReceivedMs = QDateTime::currentMSecsSinceEpoch();
     m_datagramLogger.logDatagram(datagram, m_udpSocket->localPort());
 
     // 更新字节统计
@@ -269,7 +304,6 @@ void VideoReceiver::onReadyRead() {
                                    std::memory_order_relaxed);
     m_bytesInLastSecond.fetch_add(static_cast<quint64>(datagram.size()),
                                   std::memory_order_relaxed);
-    const qint64 packetReceivedMs = QDateTime::currentMSecsSinceEpoch();
     m_lastPacketMs.store(packetReceivedMs, std::memory_order_relaxed);
 
     // 处理数据包
@@ -284,6 +318,9 @@ void VideoReceiver::onReadyRead() {
   for (const AssembledVideoFrame &frame : completedFrames) {
     decodeAssembledFrame(frame);
   }
+
+  if (m_udpSocket->hasPendingDatagrams())
+    QTimer::singleShot(0, this, &VideoReceiver::onReadyRead);
 
   // 更新统计信息（每秒一次）
   updateStats();
@@ -351,7 +388,7 @@ void VideoReceiver::onReadyRead() {
 
 /**
  * @brief 解析 UDP 视频数据包（官方协议格式）
- * @details 根据 RoboMaster 2026 官方协议解析：
+ * @details 根据 RoboMaster 2027 官方协议解析：
  *
  *          包格式（无 SOF/CRC）：
  *          ┌────────────┬──────────────┬──────────────┬────────────────┐
@@ -371,15 +408,15 @@ void VideoReceiver::onReadyRead() {
 void VideoReceiver::processPacket(const QByteArray &packet,
                                   qint64 packetReceivedMs) {
   // 详细日志开启时，每 100 个包记录一次包头摘要。
-  static int packetCount = 0;
+  static thread_local quint64 packetCount = 0;
   if (verboseVideoLogEnabled() && packetCount++ % 100 == 0) {
     qDebug() << "VideoReceiver: Packet #" << packetCount
              << "size:" << packet.size() << "header:" << packet.left(8).toHex();
   }
-  // 步骤 1: 最小长度校验
+  // 步骤 1: 图传数据报长度校验
   // -------------------------------------------------------------------------
   // 官方协议：8 字节头部 + 至少 1 字节数据
-  if (packet.size() < VIDEO_HEADER_SIZE + 1) {
+  if (packet.size() <= VIDEO_HEADER_SIZE || packet.size() > VIDEO_PACKET_LIMIT) {
     return;
   }
 
@@ -401,64 +438,87 @@ void VideoReceiver::processPacket(const QByteArray &packet,
   // -------------------------------------------------------------------------
   // 步骤 3: 提取 HEVC 数据（去掉 8 字节头部）
   // -------------------------------------------------------------------------
-  QByteArray hevcData = packet.mid(VIDEO_HEADER_SIZE);
+  const QByteArray payload = packet.mid(VIDEO_HEADER_SIZE);
+  if (!totalBytes || totalBytes > VIDEO_FRAME_LIMIT ||
+      sliceId >= VIDEO_SLICE_LIMIT || sliceId >= totalBytes ||
+      payload.size() > totalBytes)
+    return;
 
-  // -------------------------------------------------------------------------
-  // 步骤 4: 帧重组逻辑
-  // -------------------------------------------------------------------------
+  const qint64 now = runtimeMonoMs();
   QMutexLocker locker(&m_mutex);
-  VideoFrame &frame = m_pendingFrames[frameId];
-
-  // 如果是新帧的第一个分片，初始化帧信息
-  if (frame.chunks.isEmpty()) {
-    frame.frameId = frameId;
-    frame.totalBytes = totalBytes;
-    frame.receivedBytes = 0;
-    frame.timestamp = packetReceivedMs;
-    frame.firstPacketMs = packetReceivedMs;
-    if (verboseVideoLogEnabled()) {
-      qDebug().noquote()
-          << QStringLiteral("[%1] VideoReceiver: 新帧 ID= %2 总字节= %3")
-                 .arg(videoLogTime())
-                 .arg(frameId)
-                 .arg(totalBytes);
-    }
+  // 短时间内按 16 位环形序号比较。长时间无完整帧时允许发送端从头计数。
+  if (m_haveLastFrame && now - m_lastCompleteMonoMs >= VIDEO_TIMEOUT_MS)
+    m_haveLastFrame = false;
+  if (m_haveLastFrame) {
+    const quint16 delta = static_cast<quint16>(frameId - m_lastFrameId);
+    if (delta == 0 || delta >= 0x8000)
+      return; // 已交付的帧或迟到的更早帧
   }
 
-  // 校验 totalBytes 是否一致
+  auto it = m_pendingFrames.find(frameId);
+  if (it != m_pendingFrames.end() && now - it->timestamp >= VIDEO_TIMEOUT_MS) {
+    m_pendingFrames.erase(it);
+    ++m_totalTimeoutFrames;
+    return;
+  }
+  if (it == m_pendingFrames.end()) {
+    if (m_pendingFrames.size() >= VIDEO_PENDING_LIMIT) {
+      auto oldest = m_pendingFrames.begin();
+      for (auto p = m_pendingFrames.begin(); p != m_pendingFrames.end(); ++p)
+        if (p->timestamp < oldest->timestamp)
+          oldest = p;
+      qWarning() << "VideoReceiver: pending limit, evict" << oldest.key();
+      m_pendingFrames.erase(oldest);
+    }
+    VideoFrame fresh;
+    fresh.frameId = frameId;
+    fresh.totalBytes = totalBytes;
+    fresh.timestamp = now;
+    fresh.firstPacketMs = packetReceivedMs;
+    it = m_pendingFrames.insert(frameId, fresh);
+  }
+
+  VideoFrame &frame = it.value();
   if (frame.totalBytes != totalBytes) {
-    qWarning() << "VideoReceiver: 帧" << frameId
-               << "总字节数不匹配! 旧:" << frame.totalBytes
-               << "新:" << totalBytes << "- 重置帧";
-    frame.totalBytes = totalBytes;
-    frame.receivedBytes = 0;
-    frame.chunks.clear();
-    frame.timestamp = packetReceivedMs;
-    frame.firstPacketMs = packetReceivedMs;
-    frame.lastPacketMs = 0;
+    qWarning() << "VideoReceiver: conflicting total" << frameId
+               << frame.totalBytes << totalBytes;
+    return; // 保留已经接受的声明和分片
   }
-
-  // 存储分片数据（避免重复）
-  if (!frame.chunks.contains(sliceId)) {
-    frame.chunks[sliceId] = hevcData;
-    frame.receivedBytes += hevcData.size();
-    frame.lastPacketMs = packetReceivedMs;
-
-    // 检查是否接收完成。这里只做组帧和入队，真正解码放到本轮 UDP 批量读取之后，
-    // 避免解码耗时阻塞后续 UDP datagram 读取。
-    if (frame.receivedBytes >= frame.totalBytes) {
-      if (verboseVideoLogEnabled()) {
-        qDebug() << "VideoReceiver: 帧" << frameId << "接收完成，开始组装";
-      }
-      AssembledVideoFrame assembled = assembleFrame(frameId);
-      m_lastFrameId = frameId;
-      m_pendingFrames.remove(frameId);
-      if (assembled.valid) {
-        m_completedFrameQueue.append(std::move(assembled));
-      }
-    }
-  } else {
+  const auto previous = frame.chunks.constFind(sliceId);
+  if (previous != frame.chunks.cend()) {
     ++frame.duplicateSliceCount;
+    if (previous.value() != payload) {
+      qWarning() << "VideoReceiver: conflicting slice" << frameId << sliceId;
+      m_pendingFrames.erase(it);
+    }
+    return;
+  }
+  if (payload.size() > frame.totalBytes - frame.receivedBytes) {
+    qWarning() << "VideoReceiver: byte overflow" << frameId;
+    m_pendingFrames.erase(it);
+    return;
+  }
+  frame.chunks.insert(sliceId, payload);
+  frame.receivedBytes += static_cast<quint32>(payload.size());
+  frame.lastPacketMs = packetReceivedMs;
+  if (frame.receivedBytes < frame.totalBytes)
+    return;
+
+  AssembledVideoFrame assembled = assembleFrame(frameId);
+  m_pendingFrames.erase(it);
+  if (!assembled.valid)
+    return;
+
+  m_lastFrameId = frameId;
+  m_haveLastFrame = true;
+  m_lastCompleteMonoMs = now;
+  m_completedFrameQueue.append(std::move(assembled));
+  // 新帧已经交付，清掉被越过的残帧，避免它们稍后超时触发第二次恢复。
+  for (auto p = m_pendingFrames.begin(); p != m_pendingFrames.end();) {
+    if (static_cast<quint16>(p.key() - frameId) >= 0x8000)
+      p = m_pendingFrames.erase(p);
+    else
+      ++p;
   }
 }
 
@@ -477,29 +537,25 @@ AssembledVideoFrame VideoReceiver::assembleFrame(quint16 frameId) {
 
   const quint16 expectedFrameId = static_cast<quint16>(m_lastFrameId + 1);
   VideoFrame &frame = m_pendingFrames[frameId];
-  if (m_lastFrameId != 0 && frameId != expectedFrameId) {
-    const quint16 gap = static_cast<quint16>(frameId - expectedFrameId);
-    frame.frameGapCount = gap == 0 ? 1 : gap;
-    m_totalGapEvents.fetch_add(1, std::memory_order_relaxed);
-    markTransportDiscontinuity(
-        QStringLiteral("检测到图传帧缺口，期望 %1，实际收到 %2")
-            .arg(expectedFrameId)
-            .arg(frameId));
+  // QMap 键已去重、按升序排列。起点为 0 且末号 + 1 等于数量，才没有缺号。
+  if (frame.chunks.isEmpty() || frame.chunks.firstKey() != 0 ||
+      frame.chunks.lastKey() + 1 != frame.chunks.size() ||
+      frame.receivedBytes != frame.totalBytes) {
+    qWarning() << "VideoReceiver: incomplete slices" << frameId;
+    return assembled;
   }
-
   QByteArray completeData;
-
-  // 按 SliceID 顺序拼接所有分片
-  // QMap 自动按 Key 排序
-  for (auto it = frame.chunks.begin(); it != frame.chunks.end(); ++it) {
-    completeData.append(it.value());
+  completeData.reserve(frame.totalBytes);
+  for (const auto &chunk : std::as_const(frame.chunks))
+    completeData.append(chunk);
+  if (completeData.size() != frame.totalBytes) {
+    qWarning() << "VideoReceiver: length mismatch" << frameId;
+    return assembled;
   }
-
-  // 校验拼接后的总长度
-  if (completeData.size() != (int)frame.totalBytes) {
-    qWarning() << "VideoReceiver: 帧" << frameId << "组装长度不匹配: 预期"
-               << frame.totalBytes << "实际" << completeData.size();
-    // 依然发送，可能只是丢失了部分数据
+  if (m_haveLastFrame && frameId != expectedFrameId) {
+    assembled.missingBefore = static_cast<quint16>(frameId - expectedFrameId);
+    frame.frameGapCount = assembled.missingBefore;
+    ++m_totalGapEvents;
   }
 
   // 更新统计
@@ -533,6 +589,10 @@ void VideoReceiver::decodeAssembledFrame(const AssembledVideoFrame &frame) {
   // ---------------------------------------------------------------------------
   // 使用 FFmpeg HEVC 解码器解码。该阶段不持有 m_mutex，避免阻塞 UDP 入队。
   // ---------------------------------------------------------------------------
+  // 处理到缺口后的那一帧再通知解码器，避免提前重置同批次的前序帧。
+  if (frame.missingBefore)
+    markTransportDiscontinuity(QStringLiteral("帧 %1 前缺少 %2 帧")
+                                   .arg(frame.frameId).arg(frame.missingBefore));
   emit hevcDataReady(frame.frameId, frame.data);
   if (m_hevcDecoder && m_hevcDecoder->isInitialized()) {
     const qint64 decodeStartMs = QDateTime::currentMSecsSinceEpoch();
@@ -714,11 +774,11 @@ void VideoReceiver::resetHeroVideoStreamState() {
 void VideoReceiver::cleanupOldFrames() {
   QString discontinuityReason;
   QMutexLocker locker(&m_mutex);
-  qint64 currentTime = QDateTime::currentMSecsSinceEpoch();
+  const qint64 currentTime = runtimeMonoMs();
 
   auto it = m_pendingFrames.begin();
   while (it != m_pendingFrames.end()) {
-    if (currentTime - it.value().timestamp > 500) { // 500ms 超时
+    if (currentTime - it.value().timestamp >= VIDEO_TIMEOUT_MS) {
       qDebug().noquote() << QStringLiteral("[%1] VideoReceiver: 清理超时帧 %2")
                                 .arg(videoLogTime())
                                 .arg(it.key());
