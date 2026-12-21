@@ -45,13 +45,13 @@ class VideoStreamer:
     遵循官方协议：8字节包头 + HEVC 数据
     """
 
-    # UDP 最佳负载大小 (MTU 1500 - IP头20 - UDP头8 - 协议头8)
-    MAX_PAYLOAD_SIZE = 1464
+    # 2027 主图传，传给 sendto 的整包上限包含 8 字节图传头。
+    MAX_PAYLOAD_SIZE = 1400
 
     # 包头格式: 帧编号(H 2B), 分片序号(H 2B), 帧总字节数(I 4B)
     # 使用大端序 (!)
     HEADER_FORMAT = "!HHI"
-    HEADER_SIZE = 8  # 2 + 2 + 4 = 8 字节
+    HEADER_SIZE = struct.calcsize(HEADER_FORMAT)  # 2 + 2 + 4 = 8
 
     def __init__(self, target_ip="127.0.0.1", port=3334, video_dir=None):
         """

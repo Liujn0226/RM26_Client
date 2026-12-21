@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-video_sender.py - RoboMaster 2026 视频协议测试发送器
+video_sender.py - RoboMaster 2027 视频协议测试发送器
 
 根据官方协议规范，将视频文件转换为 HEVC 并通过 UDP 发送。
 
@@ -33,7 +33,18 @@ from sim.server.hevc_annexb import HevcAnnexBFrameExtractor
 # 配置常量
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 3334
-MTU_SIZE = 1400  # UDP 最大传输单元（留余量避免分片）
+MAX_PACKET_BYTES = 1400
+HEADER = struct.Struct(">HHI")
+CHUNK_BYTES = MAX_PACKET_BYTES - HEADER.size  # 1392
+
+
+def video_packets(frame_id: int, frame_data: bytes):
+    """按帧分片。只让包头内的帧号回绕，累计发送帧数继续递增。"""
+    total = len(frame_data)
+    for index, offset in enumerate(range(0, total, CHUNK_BYTES)):
+        header = HEADER.pack(frame_id & 0xFFFF, index, total)
+        yield header + frame_data[offset : offset + CHUNK_BYTES]
+
 
 
 def send_video_as_hevc_udp(video_path: str, host: str, port: int, loop: bool = True):
@@ -55,7 +66,7 @@ def send_video_as_hevc_udp(video_path: str, host: str, port: int, loop: bool = T
     process = None
 
     print(f"[video_sender] 开始发送到 {host}:{port}")
-    print(f"[video_sender] MTU: {MTU_SIZE}")
+    print(f"[video_sender] 单包上限: {MAX_PACKET_BYTES} B, 视频净载荷上限: {CHUNK_BYTES} B")
     print(f"[video_sender] 循环模式: {'开启' if loop else '关闭'}")
 
     try:
@@ -95,59 +106,21 @@ def send_video_as_hevc_udp(video_path: str, host: str, port: int, loop: bool = T
 
         while True:
             chunk = process.stdout.read(4096)
-            if not chunk:
-                for frame_data in extractor.flush():
-                    total_frame_bytes = len(frame_data)
-                    num_slices = (total_frame_bytes + MTU_SIZE - 1) // MTU_SIZE
-
-                    for slice_id in range(num_slices):
-                        offset = slice_id * MTU_SIZE
-                        slice_data = frame_data[offset : offset + MTU_SIZE]
-                        header = struct.pack(
-                            ">HHI", frame_id, slice_id, total_frame_bytes
-                        )
-                        packet = header + slice_data
-                        sock.sendto(packet, (host, port))
-                        total_bytes_sent += len(packet)
-
-                    if frame_id % 30 == 0:
-                        bitrate = (
-                            total_bytes_sent
-                            * 8
-                            / max(time.time() - start_time, 0.001)
-                            / 1024
-                            / 1024
-                        )
-                        print(
-                            f"[video_sender] Frame {frame_id}, Bitrate: {bitrate:.2f} Mbps, Slices: {num_slices}"
-                        )
-                    frame_id += 1
-                break
-
-            for frame_data in extractor.push(chunk):
-                total_frame_bytes = len(frame_data)
-                num_slices = (total_frame_bytes + MTU_SIZE - 1) // MTU_SIZE
-
-                for slice_id in range(num_slices):
-                    offset = slice_id * MTU_SIZE
-                    slice_data = frame_data[offset : offset + MTU_SIZE]
-                    header = struct.pack(">HHI", frame_id, slice_id, total_frame_bytes)
-                    packet = header + slice_data
+            frames = extractor.push(chunk) if chunk else extractor.flush()
+            for frame_data in frames:
+                num_slices = 0
+                for packet in video_packets(frame_id, frame_data):
                     sock.sendto(packet, (host, port))
                     total_bytes_sent += len(packet)
-
+                    num_slices += 1
                 if frame_id % 30 == 0:
-                    bitrate = (
-                        total_bytes_sent
-                        * 8
-                        / max(time.time() - start_time, 0.001)
-                        / 1024
-                        / 1024
-                    )
+                    bitrate = total_bytes_sent * 8 / max(time.time() - start_time, 0.001) / 1024 / 1024
                     print(
                         f"[video_sender] Frame {frame_id}, Bitrate: {bitrate:.2f} Mbps, Slices: {num_slices}"
                     )
                 frame_id += 1
+            if not chunk:
+                break
 
         process.terminate()
         process.wait()
@@ -183,7 +156,7 @@ def main():
     host = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_HOST
     port = int(sys.argv[3]) if len(sys.argv) > 3 else DEFAULT_PORT
 
-    print(f"[video_sender] RoboMaster 2026 视频协议测试发送器")
+    print(f"[video_sender] RoboMaster 2027 视频协议测试发送器")
     print(f"[video_sender] 视频文件: {video_path}")
     print(f"[video_sender] 目标地址: {host}:{port}")
     print()
