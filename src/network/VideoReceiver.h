@@ -52,6 +52,8 @@
 #include "H264StreamRecoveryPolicy.h"
 #include <QVector>
 #include <atomic>
+#include <QThread>
+#include <deque>
 
 #if defined(RM_ENABLE_FFMPEG)
 extern "C" {
@@ -110,6 +112,9 @@ struct VideoFrame {
 
 struct AssembledVideoFrame {
   bool valid = false;
+  bool resetBefore = false;
+  qint64 queuedMs = 0;
+  QString timeoutReason;
   quint16 frameId = 0;
   quint16 missingBefore = 0;
   QByteArray data;
@@ -184,9 +189,22 @@ public:
   quint32 totalTimeoutFrames() const { return m_totalTimeoutFrames.load(); }
   quint32 totalGapEvents() const { return m_totalGapEvents.load(); }
   bool waitingForKeyframeRecovery() const { return m_waitingForKeyframeRecovery.load(); }
+  quint64 decodeQueueDrops() const { return m_decodeQueueDrops.load(); }
   HevcDecoder *decoder() const { return m_hevcDecoder; }
 
+  void recordPaint(qint64 ns, quint64 drops, qint64 gapMs) {
+    // The GUI is the sole writer. Sampling can only reset the peak to zero.
+    auto peak = m_peakPaintGapMs.load();
+    while (gapMs > peak && !m_peakPaintGapMs.compare_exchange_weak(peak, gapMs)) {}
+
+    m_paintNs += ns;
+    m_uiDrops.store(drops);
+    ++m_paints;
+  }
+
 signals:
+  void videoOnlineChanged(bool online);
+  void performanceUpdated(double decodeFps, double paintFps, const QString &backend);
   // --- 信号定义 ---
 
   /**
@@ -278,6 +296,27 @@ private:
   // ---------------------------------------------------------------------------
   // HEVC 解码器
   // ---------------------------------------------------------------------------
+  QThread *m_decodeThread = nullptr;
+  QMutex m_decodeMutex;
+  std::deque<AssembledVideoFrame> m_decodeQueue;
+  std::atomic<quint64> m_decodeQueueDrops{0};
+  bool m_decodeScheduled = false;
+  bool m_waitForIrap = false;
+  qint64 m_lastOutputMonoMs = 0; // decoder thread only
+  qint64 m_sampleStartMs = 0;
+  quint32 m_sampleAssembled = 0;
+  bool m_streamActive = false;
+  bool m_videoOnline = false;
+  qint64 m_lastOnlineFrameMs = 0;
+  void setVideoOnline(bool online);
+  std::atomic<qint64> m_peakPaintGapMs{0};
+  std::atomic<int> m_paints{0}, m_dequeued{0};
+  std::atomic<qint64> m_paintNs{0}, m_waitMs{0};
+  std::atomic<quint64> m_uiDrops{0};
+  void samplePerformance(bool clear = false);
+  bool m_logDatagrams = false;
+  void enqueueDecode(AssembledVideoFrame frame);
+  void drainDecodeQueue();
   HevcDecoder *m_hevcDecoder; ///< HEVC 解码器实例
   H264Decoder *m_h264Decoder = nullptr; ///< H.264 解码器实例
   QVector<AssembledVideoFrame> m_completedFrameQueue; ///< 已组装待解码帧队列
@@ -326,7 +365,7 @@ private:
   /**
    * @brief 解码并投递已组装帧
    */
-  void decodeAssembledFrame(const AssembledVideoFrame &frame);
+  void decodeAssembledFrame(const AssembledVideoFrame &frame, bool skipPresentation);
 
   /**
    * @brief 清理超时帧

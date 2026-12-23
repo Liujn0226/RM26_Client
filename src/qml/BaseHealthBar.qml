@@ -17,6 +17,7 @@ Item {
     property int maxHealth: 5000
     property bool isBlue: false
     property bool invincible: false
+    property bool pulseShield: true
     property bool showHealthText: true
     property int deepLayerHealth: 3000
 
@@ -103,7 +104,7 @@ Item {
     }
 
     SequentialAnimation {
-        running: root.invincible
+        running: root.visible && root.invincible && root.pulseShield
         loops: Animation.Infinite
         NumberAnimation { target: root; property: "invinciblePulse"; to: 1.0; duration: 560; easing.type: Easing.InOutSine }
         NumberAnimation { target: root; property: "invinciblePulse"; to: 0.0; duration: 560; easing.type: Easing.InOutSine }
@@ -231,7 +232,7 @@ Item {
         source: root.invincibleSource
         fillMode: Image.Stretch
         visible: root.invincible
-        opacity: 0.58 + root.invinciblePulse * 0.35
+        opacity: root.pulseShield ? 0.58 + root.invinciblePulse * 0.35 : 0.76
     }
 
     // 血量数字

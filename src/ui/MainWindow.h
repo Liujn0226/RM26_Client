@@ -280,6 +280,7 @@ private:
   void updateTacticalTimedEventPopupState(); // 同步战术定时事件弹窗显示状态
   void ensureTacticalTimedEventPopupRaisedIfActive(); // 战术事件弹窗置顶
   void scheduleOverlayLayerRestack(); // 统一延迟刷新战术页/阶段弹窗/事件弹窗层级
+  void syncVideoOverlayComposition();
   void restackOverlayLayers(); // 固定比赛阶段弹窗、战术全屏地图与事件弹窗顺序
   bool shouldRaiseTacticalPageAboveEventPopups() const; // 战术全屏地图是否应压过事件弹窗
   void showTacticalTimedEventPopupForTest(); // 手动测试战术定时事件弹窗
@@ -512,7 +513,6 @@ private:
 
   // --- 系统核心对象 ---
   QTimer *m_updateTimer = nullptr;            // 主循环刷新定时器
-  QTimer *m_videoConnectionTimer = nullptr;   // 图传连接超时检测定时器
   QTimer *m_popupRaiseTimer = nullptr;        // 弹窗抬升防抖定时器
   GameData *m_gameData = nullptr;             // 比赛数据模型单例
   NetworkManager *m_networkManager = nullptr; // 网络通信管理器

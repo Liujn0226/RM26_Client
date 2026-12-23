@@ -3,8 +3,11 @@
 #include "ui/MainWindow.h"
 #include "widgets/GameResultWidget.h"
 #include "widgets/HeroVideoWidget.h"
+#include "widgets/VideoBackgroundWidget.h"
 
 #include <QApplication>
+#include <QPainter>
+#include <QScreen>
 #include <QElapsedTimer>
 #include <QImage>
 #include <QLabel>
@@ -85,6 +88,66 @@ private slots:
   }
 
 #ifdef RM_HAS_MQTT
+  void testOperationVideoComposition() {
+    if (!qEnvironmentVariableIsSet("RM_TEST_VIDEO_COMPOSITION") ||
+        QGuiApplication::platformName() != "windows")
+      QSKIP("Requires a visible Windows desktop and foreground test window");
+
+    RM::MainWindow window(nullptr, /*startBackgroundServices=*/false);
+    window.setWindowFlag(Qt::WindowStaysOnTopHint);
+    window.resize(1280, 720);
+    window.show();
+    window.activateWindow();
+    QTRY_VERIFY(window.isActiveWindow());
+    auto *video = window.findChild<RM::VideoBackgroundWidget *>();
+    auto *page = window.findChild<QQuickWidget *>(QStringLiteral("tacticalPageWidget"));
+    QVERIFY(video && page);
+    QTest::keyClick(&window, Qt::Key_T, Qt::ControlModifier);
+    QTRY_VERIFY(!page->isVisible());
+    video->playUrl("udp://127.0.0.1:0");
+
+    const QColor bars[] = {Qt::red, Qt::green, Qt::yellow, Qt::blue, Qt::magenta, Qt::cyan};
+    auto sendFrame = [&](int offset) {
+      QImage frame(600, 360, QImage::Format_RGBX8888);
+      QPainter painter(&frame);
+      for (int i = 0; i < 6; ++i)
+        painter.fillRect(i * 100, 0, 100, frame.height(), bars[(i + offset) % 6]);
+      painter.end();
+      emit video->getVideoReceiver()->imageReceivedTimed(offset + 1, frame, 0, 0, 0, 0, 0, 0);
+    };
+    // A correct GPU texture can still be hidden behind an opaque HUD.
+    // Sample the composited desktop only inside our foreground client area.
+    auto barsVisible = [&](int offset) {
+      if (QApplication::topLevelAt(window.mapToGlobal(window.rect().center())) != &window)
+        return false;
+      const QPoint p = window.mapToGlobal(QPoint()) - window.screen()->geometry().topLeft();
+      const QImage shot = window.screen()->grabWindow(
+          0, p.x(), p.y(), window.width(), window.height()).toImage();
+      if (shot.isNull())
+        return false;
+      for (int i = 0; i < 6; ++i) {
+        const QColor actual = shot.pixelColor(shot.width() * (2 * i + 1) / 12,
+                                              shot.height() * 2 / 5);
+        const QColor expected = bars[(i + offset) % 6];
+        if (qAbs(actual.red() - expected.red()) > 60 ||
+            qAbs(actual.green() - expected.green()) > 60 ||
+            qAbs(actual.blue() - expected.blue()) > 60)
+          return false;
+      }
+      return true;
+    };
+    sendFrame(0);
+    QTRY_VERIFY(video->presentedFrameCount() > 0);
+    QTRY_VERIFY(barsVisible(0));
+    window.toggleSettingsPanel();
+    window.toggleSettingsPanel();
+    QTest::keyClick(&window, Qt::Key_T, Qt::ControlModifier);
+    QTRY_VERIFY(page->isVisible());
+    QTest::keyClick(&window, Qt::Key_T, Qt::ControlModifier);
+    QTRY_VERIFY(!page->isVisible());
+    sendFrame(1);
+    QTRY_VERIFY(barsVisible(1));
+  }
   void testFieldControlSnapshotsAndEventsInBothMaps() {
     RM::MainWindow window(nullptr, /*startBackgroundServices=*/false);
     auto *game = window.findChild<GameData *>();
@@ -216,6 +279,38 @@ private slots:
       QVERIFY(deliver(network, QStringLiteral("RadarInfoToClient"), radar));
       checkRobot(1, "enemyRobots", state);
       checkRobot(101, "allyRobots", (state + 1) % 3);
+      QVERIFY(mini->rootObject()->property("pulseActive").toBool());
+    }
+
+    radar.mutable_robot_info(4)->set_is_high_light(0);
+    QVERIFY(deliver(network, QStringLiteral("RadarInfoToClient"), radar));
+    QVERIFY(!mini->rootObject()->property("pulseActive").toBool());
+    for (const char *alarm : {"redBaseAttacked", "blueBaseAttacked"}) {
+      QVERIFY(mini->rootObject()->setProperty(alarm, true));
+      QVERIFY(mini->rootObject()->property("pulseActive").toBool());
+      QVERIFY(mini->rootObject()->setProperty(alarm, false));
+      QVERIFY(!mini->rootObject()->property("pulseActive").toBool());
+    }
+  }
+
+  void testVideoKeepsBothBaseShieldsVisibleWithoutPulsing() {
+    RM::MainWindow window(nullptr, /*startBackgroundServices=*/false);
+    auto *top = findPanel(window, QStringLiteral("TopInfoBar.qml"));
+    QVERIFY(top && top->rootObject());
+    auto *bar = top->rootObject();
+    QVERIFY(bar->setProperty("redInvincible", true));
+    QVERIFY(bar->setProperty("blueInvincible", true));
+    for (const double fps : {0.0, 60.0, 0.0}) {
+      QVERIFY(bar->setProperty("videoPaintFps", fps));
+      for (bool blue : {false, true}) {
+        auto *shield = findQuickItem(bar, [blue](QQuickItem *item) {
+          return item->property("pulseShield").isValid() &&
+                 item->property("isBlue").toBool() == blue;
+        });
+        QVERIFY(shield);
+        QVERIFY(shield->property("invincible").toBool());
+        QCOMPARE(shield->property("pulseShield").toBool(), fps == 0.0);
+      }
     }
   }
 
@@ -326,6 +421,39 @@ private slots:
     if (!dir.isEmpty())
       window.grab().save(dir + "/tactical.png");
     QTest::keyClick(&window, Qt::Key_T, Qt::ControlModifier);
+    auto *hint = window.findChild<QLabel *>("exchangeHint");
+    auto *gameState = window.findChild<GameData *>();
+    QVERIFY(hint && gameState);
+    QTRY_VERIFY(hint->isVisible());
+    {
+      struct Restacks final : QObject {
+        int count = 0;
+        bool eventFilter(QObject *, QEvent *event) override {
+          if (event->type() == QEvent::ZOrderChange)
+            ++count;
+          return false;
+        }
+      } restacks;
+      hint->installEventFilter(&restacks);
+      auto &robot = gameState->getRobotDataRef(gameState->currentRobotId());
+      const auto savedHeal = robot.canRemoteHeal;
+      const auto savedAmmo = robot.canRemoteAmmo;
+      robot.canRemoteHeal = robot.canRemoteAmmo = false;
+      emit gameState->myRobotUpdated();
+      const auto disabledHint = hint->text();
+      restacks.count = 0;
+      emit gameState->myRobotUpdated();
+      QCOMPARE(restacks.count, 0);
+      robot.canRemoteHeal = robot.canRemoteAmmo = true;
+      emit gameState->myRobotUpdated();
+      QVERIFY(hint->text() != disabledHint);
+      restacks.count = 0;
+      emit gameState->myRobotUpdated();
+      QCOMPARE(restacks.count, 0);
+      robot.canRemoteHeal = savedHeal;
+      robot.canRemoteAmmo = savedAmmo;
+      emit gameState->myRobotUpdated();
+    }
     if (!dir.isEmpty()) {
       window.toggleSettingsPanel();
       QTest::qWait(40);

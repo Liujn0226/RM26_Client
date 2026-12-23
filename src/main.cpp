@@ -108,7 +108,9 @@ void runtimeMessageHandler(QtMsgType type, const QMessageLogContext &context,
       g_runtimeLogFile->write("\n");
       wroteToFile = true;
       ++g_runtimeLogWriteCount;
-      if (g_runtimeLogWriteCount % 64 == 0 || type == QtWarningMsg ||
+      // Keep the one-second video sample visible even when detailed logs are off.
+      if (g_runtimeLogWriteCount % 64 == 0 || msg.startsWith(QStringLiteral("[VideoPerf]")) ||
+          type == QtWarningMsg ||
           type == QtCriticalMsg || type == QtFatalMsg) {
         g_runtimeLogFile->flush();
       }

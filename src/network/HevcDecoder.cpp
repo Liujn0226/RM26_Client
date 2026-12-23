@@ -5,9 +5,9 @@
  *
  *          解码流程：
  *          1. 通过 av_parser_parse2 解析输入数据
- *          2. 解析器输出完整的 NAL 单元
- *          3. 将 NAL 单元发送给解码器
- *          4. 从解码器获取解码帧
+ *          2. 解析器输出完整访问单元
+ *          3. 将访问单元发送给解码器
+ *          4. 接收解码帧，硬件帧先下载到内存
  *          5. 将 YUV 转为 RGB，再生成 QImage
  *
  * @author Clear
@@ -16,369 +16,540 @@
 
 #include "HevcDecoder.h"
 #include <QElapsedTimer>
+#include <QScopedValueRollback>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #include <QDebug>
 #include <QThread>
 #include <QtGlobal>
 
+#include <climits>
+#include <cstring>
+
+#if defined(RM_ENABLE_FFMPEG) && defined(Q_OS_WIN)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <d3d11.h>
+#include <d3d9.h>
+#include <dxva2api.h>
+#include <libavutil/hwcontext_d3d11va.h>
+#include <libavutil/hwcontext_dxva2.h>
+#endif
+
 namespace RM {
 
 #if defined(RM_ENABLE_FFMPEG)
-
 namespace {
-
-// 从带起始码的 Annex-B 数据中提取 HEVC NAL 单元类型。
-// 找不到起始码或 NAL 头时返回 -1。
-int extractHevcNalType(const uint8_t *data, int size) {
-  if (!data || size < 3)
-    return -1;
-  int scLen = 0;
-  if (size >= 4 && data[0] == 0x00 && data[1] == 0x00 &&
-      data[2] == 0x00 && data[3] == 0x01) {
-    scLen = 4;
-  } else if (data[0] == 0x00 && data[1] == 0x00 && data[2] == 0x01) {
-    scLen = 3;
-  }
-  if (scLen == 0 || size < scLen + 2)
-    return -1;
-  return (data[scLen] >> 1) & 0x3F;
+QString ffError(int code) {
+  char buf[AV_ERROR_MAX_STRING_SIZE] = {};
+  av_strerror(code, buf, sizeof(buf));
+  return QString::fromUtf8(buf);
 }
 
+QString deviceName(AVBufferRef *ref) {
+  if (!ref)
+    return QStringLiteral("CPU");
+#ifdef Q_OS_WIN
+  auto *ctx = reinterpret_cast<AVHWDeviceContext *>(ref->data);
+  if (ctx->type == AV_HWDEVICE_TYPE_D3D11VA) {
+    auto *hw = static_cast<AVD3D11VADeviceContext *>(ctx->hwctx);
+    IDXGIDevice *device = nullptr;
+    if (hw->device && SUCCEEDED(hw->device->QueryInterface(IID_PPV_ARGS(&device)))) {
+      IDXGIAdapter *adapter = nullptr;
+      HRESULT hr = device->GetAdapter(&adapter);
+      device->Release();
+      if (SUCCEEDED(hr)) {
+        DXGI_ADAPTER_DESC desc{};
+        hr = adapter->GetDesc(&desc);
+        adapter->Release();
+        if (SUCCEEDED(hr))
+          return QString::fromWCharArray(desc.Description);
+      }
+    }
+  } else if (ctx->type == AV_HWDEVICE_TYPE_DXVA2) {
+    auto *mgr = static_cast<AVDXVA2DeviceContext *>(ctx->hwctx)->devmgr;
+    HANDLE handle = nullptr;
+    if (mgr && SUCCEEDED(mgr->OpenDeviceHandle(&handle))) {
+      IDirect3DDevice9 *dev = nullptr;
+      QString name;
+      if (SUCCEEDED(mgr->LockDevice(handle, &dev, FALSE))) {
+        IDirect3D9 *api = nullptr;
+        D3DDEVICE_CREATION_PARAMETERS params{};
+        if (SUCCEEDED(dev->GetCreationParameters(&params)) &&
+            SUCCEEDED(dev->GetDirect3D(&api))) {
+          D3DADAPTER_IDENTIFIER9 desc{};
+          if (SUCCEEDED(api->GetAdapterIdentifier(params.AdapterOrdinal, 0, &desc)))
+            name = QString::fromLocal8Bit(desc.Description);
+          api->Release();
+        }
+        mgr->UnlockDevice(handle, FALSE);
+        dev->Release();
+      }
+      mgr->CloseDeviceHandle(handle);
+      if (!name.isEmpty())
+        return name;
+    }
+  }
+#endif
+  return QStringLiteral("unknown");
+}
+
+int prefix(const uint8_t *p, int n) {
+  if (n < 3 || p[0] || p[1])
+    return 0;
+  if (p[2] == 1)
+    return 3;
+  return n >= 4 && !p[2] && p[3] == 1 ? 4 : 0;
+}
 } // namespace
-// --- 构造与析构 ---
 
 HevcDecoder::HevcDecoder(QObject *parent)
     : QObject(parent), m_codec(nullptr), m_codecContext(nullptr),
-      m_parser(nullptr), m_frame(nullptr), m_frameRGB(nullptr),
-      m_packet(nullptr), m_swsContext(nullptr), m_rgbBuffer(nullptr),
+      m_parser(nullptr), m_frame(nullptr), m_download(nullptr),
+      m_packet(nullptr), m_swsContext(nullptr),
       m_initialized(false), m_decodedFrameCount(0), m_width(0), m_height(0),
       m_pixelFormat(AV_PIX_FMT_NONE), m_lastDecodeTimeMs(0.0),
       m_totalDecodeTimeMs(0.0), m_decodeSampleCount(0) {}
 
 HevcDecoder::~HevcDecoder() { cleanup(); }
 
-// --- 初始化 ---
+const char *HevcDecoder::backendName() const {
+  switch (m_backend) {
+  case Backend::D3D11VA: return "D3D11VA";
+  case Backend::DXVA2: return "DXVA2";
+  default: return "Software";
+  }
+}
+
+AVPixelFormat HevcDecoder::selectFormat(AVCodecContext *ctx,
+                                        const AVPixelFormat *formats) {
+  auto *self = static_cast<HevcDecoder *>(ctx->opaque);
+  for (auto *p = formats; *p != AV_PIX_FMT_NONE; ++p) {
+    if (*p == self->m_hwFormat)
+      return *p;
+  }
+  self->m_formatRejected = true;
+  return AV_PIX_FMT_NONE;
+}
+
+bool HevcDecoder::openBackend(Backend first) {
+  av_frame_unref(m_frame);
+  av_frame_unref(m_download);
+  av_buffer_unref(&m_downloadPool);
+  avcodec_free_context(&m_codecContext);
+  m_confirmed = false;
+  m_needKeyframe = true;
+  m_badPackets = 0;
+  const auto alternate = m_preferred == Backend::DXVA2 ? Backend::D3D11VA : Backend::DXVA2;
+  bool reached = false;
+  for (Backend candidate : {m_preferred, alternate, Backend::Software}) {
+    reached |= candidate == first;
+    if (!reached)
+      continue;
+    m_backend = candidate;
+    m_formatRejected = false;
+    m_hwFormat = AV_PIX_FMT_NONE;
+    auto *ctx = avcodec_alloc_context3(m_codec);
+    if (!ctx)
+      return false;
+    ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    int err = 0;
+    QString step;
+    if (candidate == Backend::Software) {
+      ctx->thread_count = qBound(1, QThread::idealThreadCount() - 1, 6);
+      ctx->thread_type = FF_THREAD_SLICE;
+      ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+      ctx->skip_loop_filter = AVDISCARD_NONREF;
+    } else {
+      const auto type = candidate == Backend::D3D11VA
+                            ? AV_HWDEVICE_TYPE_D3D11VA : AV_HWDEVICE_TYPE_DXVA2;
+      for (int i = 0; const auto *cfg = avcodec_get_hw_config(m_codec, i); ++i) {
+        if (cfg->device_type == type &&
+            (cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
+          m_hwFormat = cfg->pix_fmt;
+          break;
+        }
+      }
+      step = "avcodec_get_hw_config";
+      if (m_hwFormat == AV_PIX_FMT_NONE) {
+        err = AVERROR(ENOSYS);
+      } else {
+        step = "av_hwdevice_ctx_create";
+        // 直接把设备引用交给 ctx，avcodec_free_context 负责释放。
+        bool ok = false;
+        const int index = qEnvironmentVariableIntValue("RM_D3D11_ADAPTER", &ok);
+        const QByteArray adapter = QByteArray::number(index);
+        const bool explicitDevice = type == AV_HWDEVICE_TYPE_D3D11VA && ok && index >= 0;
+        err = av_hwdevice_ctx_create(&ctx->hw_device_ctx, type,
+                                     explicitDevice ? adapter.constData() : nullptr, nullptr, 0);
+        if (err < 0 && explicitDevice) {
+          qWarning() << "[VideoDecoder] adapter unavailable" << index << ffError(err);
+          err = av_hwdevice_ctx_create(&ctx->hw_device_ctx, type, nullptr, nullptr, 0);
+        }
+        ctx->opaque = this;
+        ctx->get_format = selectFormat;
+        ctx->thread_count = 1;
+      }
+    }
+    if (err >= 0) {
+      step = "avcodec_open2";
+      err = avcodec_open2(ctx, m_codec, nullptr);
+    }
+    if (err >= 0) {
+      m_codecContext = ctx;
+      qInfo().noquote() << "[VideoDecoder] candidate=" << backendName()
+                        << "waiting_for_first_frame";
+      if (candidate != first)
+        qInfo().nospace() << "[VideoDecoder] fallback=" << backendName();
+      return true;
+    }
+    qWarning().noquote() << "[VideoDecoder]" << backendName() << step << ffError(err);
+    avcodec_free_context(&ctx);
+  }
+  return false;
+}
 
 bool HevcDecoder::initialize() {
   QMutexLocker locker(&m_mutex);
-
-  if (m_initialized) {
+  if (m_initialized)
     return true;
-  }
-
-  // -------------------------------------------------------------------------
-  // 步骤 1: 查找 HEVC 解码器
-  // -------------------------------------------------------------------------
   m_codec = avcodec_find_decoder(AV_CODEC_ID_HEVC);
-  if (!m_codec) {
-    qCritical() << "HevcDecoder: 未找到 HEVC 解码器";
-    emit decodingError("HEVC decoder not found");
-    return false;
-  }
-  qDebug() << "HevcDecoder: 找到解码器:" << m_codec->name;
-
-  // -------------------------------------------------------------------------
-  // 步骤 2: 创建解析器（关键！用于维护 NAL 边界）
-  // -------------------------------------------------------------------------
-  m_parser = av_parser_init(m_codec->id);
-  if (!m_parser) {
-    qCritical() << "HevcDecoder: 无法创建解析器";
-    emit decodingError("Failed to create parser");
-    return false;
-  }
-  qDebug() << "HevcDecoder: 创建解析器成功";
-
-  // -------------------------------------------------------------------------
-  // 步骤 3: 分配解码器上下文
-  // -------------------------------------------------------------------------
-  m_codecContext = avcodec_alloc_context3(m_codec);
-  if (!m_codecContext) {
-    qCritical() << "HevcDecoder: 无法分配解码器上下文";
-    cleanup();
-    return false;
-  }
-
-  // 实时图传优先低延迟和稳定帧率；slice threading 通常比 frame threading 少一帧排队延迟。
-  const int idealThreads = qMax(1, QThread::idealThreadCount());
-  m_codecContext->thread_count = qBound(1, idealThreads - 1, 6);
-  m_codecContext->thread_type = FF_THREAD_SLICE;
-  m_codecContext->flags |= AV_CODEC_FLAG_LOW_DELAY;
-  m_codecContext->flags2 |= AV_CODEC_FLAG2_FAST;
-  m_codecContext->skip_loop_filter = AVDISCARD_NONREF;
-
-  // -------------------------------------------------------------------------
-  // 步骤 4: 打开解码器
-  // -------------------------------------------------------------------------
-  int ret = avcodec_open2(m_codecContext, m_codec, nullptr);
-  if (ret < 0) {
-    char errBuf[256];
-    av_strerror(ret, errBuf, sizeof(errBuf));
-    qCritical() << "HevcDecoder: 无法打开解码器:" << errBuf;
-    cleanup();
-    return false;
-  }
-
-  // -------------------------------------------------------------------------
-  // 步骤 5: 分配帧和数据包
-  // -------------------------------------------------------------------------
+  m_parser = av_parser_init(AV_CODEC_ID_HEVC);
   m_frame = av_frame_alloc();
-  m_frameRGB = av_frame_alloc();
+  m_download = av_frame_alloc();
   m_packet = av_packet_alloc();
-
-  if (!m_frame || !m_frameRGB || !m_packet) {
-    qCritical() << "HevcDecoder: 无法分配帧或数据包";
+  Backend first = Backend::Software;
+#ifdef Q_OS_WIN
+  const auto mode = qgetenv("RM_HEVC_BACKEND").trimmed().toLower();
+  if (mode != "software")
+    first = mode == "dxva2" ? Backend::DXVA2 : Backend::D3D11VA;
+#endif
+  if (first != Backend::Software)
+    m_preferred = first;
+  if (!m_codec || !m_parser || !m_frame || !m_download || !m_packet ||
+      !openBackend(first)) {
     cleanup();
+    locker.unlock();
+    emit decodingError("HEVC initialization failed");
     return false;
   }
-
   m_initialized = true;
-  qDebug() << "HevcDecoder: 初始化成功（连续流模式）";
   return true;
 }
 
-// --- 解码（连续流） ---
+bool HevcDecoder::fallback(const QString &reason) {
+  qWarning().noquote() << "[VideoDecoder]" << backendName() << reason;
+  if (m_backend == Backend::Software)
+    return false;
+  const auto alternate = m_preferred == Backend::DXVA2 ? Backend::D3D11VA : Backend::DXVA2;
+  const auto next = m_backend == m_preferred ? alternate : Backend::Software;
+  if (openBackend(next)) {
+    if (m_backend == next)
+      qInfo().nospace() << "[VideoDecoder] fallback=" << backendName();
+    return true;
+  }
+  cleanup();
+  qCritical() << "[VideoDecoder] no usable decoder";
+  return false;
+}
 
 QImage HevcDecoder::decode(const QByteArray &data) {
   QMutexLocker locker(&m_mutex);
-
-  if (!m_initialized || data.isEmpty()) {
-    return QImage();
-  }
-
-  const uint8_t *inputData =
-      reinterpret_cast<const uint8_t *>(data.constData());
-  int inputSize = data.size();
-  QImage resultImage;
+  if (!m_initialized || data.isEmpty() || data.size() > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)
+    return {};
   QElapsedTimer timer;
   timer.start();
-
-  // -------------------------------------------------------------------------
-  // 使用解析器处理输入数据
-  // -------------------------------------------------------------------------
-  while (inputSize > 0) {
-    // av_parser_parse2 会解析 NAL 边界
-    int parsedBytes = av_parser_parse2(
-        m_parser, m_codecContext, &m_packet->data, &m_packet->size, inputData,
-        inputSize, AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
-
-    if (parsedBytes < 0) {
-      qDebug() << "HevcDecoder: 解析错误";
+  QByteArray padded = data;
+  padded.append(AV_INPUT_BUFFER_PADDING_SIZE, '\0');
+  const auto *p = reinterpret_cast<const uint8_t *>(padded.constData());
+  int remaining = int(data.size());
+  QImage latest;
+  while (remaining > 0 && m_initialized) {
+    uint8_t *unit = nullptr;
+    int size = 0;
+    int used = av_parser_parse2(m_parser, m_codecContext, &unit, &size, p, remaining,
+                                AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
+    if (used < 0 || (!used && !size)) {
+      qWarning() << "[VideoDecoder] parser stalled" << used;
       break;
     }
-
-    inputData += parsedBytes;
-    inputSize -= parsedBytes;
-
-    // 解析器输出完整 NAL 单元后再送入解码链。
-    if (m_packet->size > 0) {
-      // 遍历数据包中的全部 NAL 单元，缓存参数集并检测 IRAP 关键帧。
-      bool hasIrap = false;
-      bool hasParamSet = false;
-      const uint8_t *p = m_packet->data;
-        int remaining = m_packet->size;
-        while (remaining >= 3) {
-          int scLen = 0;
-          if (remaining >= 4 && p[0] == 0x00 && p[1] == 0x00 &&
-              p[2] == 0x00 && p[3] == 0x01) {
-            scLen = 4;
-          } else if (p[0] == 0x00 && p[1] == 0x00 && p[2] == 0x01) {
-            scLen = 3;
-          } else {
-            break; // 找不到起始码时停止扫描。
-          }
-          // 用下一个起始码确定当前 NAL 的边界。
-          int nalEnd = remaining;
-          for (int i = scLen + 2; i < remaining - 2; ++i) {
-            if ((p[i] == 0x00 && p[i+1] == 0x00 &&
-                 (p[i+2] == 0x01 || (p[i+2] == 0x00 && i+3 < remaining && p[i+3] == 0x01)))) {
-              nalEnd = i;
-              break;
-            }
-          }
-          int nalType = (p[scLen] >> 1) & 0x3F;
-          int nalSize = nalEnd;
-
-          if (nalType == 32) { // VPS
-            m_vps = QByteArray(reinterpret_cast<const char *>(p), nalSize);
-            hasParamSet = true;
-          } else if (nalType == 33) { // SPS
-            m_sps = QByteArray(reinterpret_cast<const char *>(p), nalSize);
-            hasParamSet = true;
-          } else if (nalType == 34) { // PPS
-            m_pps = QByteArray(reinterpret_cast<const char *>(p), nalSize);
-            hasParamSet = true;
-          }
-          if (nalType >= 16 && nalType <= 21)
-            hasIrap = true;
-
-          p += nalEnd;
-          remaining -= nalEnd;
-        }
-
-      // 仅记录前 5 个 NAL 类型，供启动阶段诊断。
-      static int nalLogCount = 0;
-      if (nalLogCount < 5) {
-        int firstNalType = extractHevcNalType(m_packet->data, m_packet->size);
-        qWarning() << "HevcDecoder: NAL type=" << firstNalType
-                 << "pkt_size=" << m_packet->size
-                 << "needKeyframe=" << m_needKeyframe
-                 << "vps=" << !m_vps.isEmpty()
-                 << "sps=" << !m_sps.isEmpty()
-                 << "pps=" << !m_pps.isEmpty();
-        ++nalLogCount;
-      }
-
-      // 等待关键帧模式下，跳过非 IRAP / 非参数集 NAL，直到收到关键帧
-      if (m_needKeyframe) {
-        if (!hasIrap && !hasParamSet) {
-          continue;
-        }
-        if (hasIrap) {
-          m_needKeyframe = false;
-          qWarning() << "HevcDecoder: 收到关键帧，恢复解码";
-        }
-      }
-      QImage frame = decodePacket();
-      if (!frame.isNull()) {
-        resultImage = frame; // 返回最后一帧
-      }
-    }
+    if (size > 0)
+      processUnit(unit, size, latest);
+    remaining -= used;
+    p += used;
   }
-
-  if (!resultImage.isNull()) {
-    m_lastDecodeTimeMs = timer.nsecsElapsed() / 1000000.0;
+  if (!latest.isNull()) {
+    m_lastDecodeTimeMs = timer.nsecsElapsed() / 1e6;
     m_totalDecodeTimeMs += m_lastDecodeTimeMs;
     ++m_decodeSampleCount;
   }
-
-  return resultImage;
+  return latest;
 }
 
-// --- 解码单个数据包 ---
-
-QImage HevcDecoder::decodePacket() {
-  // 发送数据包给解码器
-  int ret = avcodec_send_packet(m_codecContext, m_packet);
-  if (ret < 0) {
-    if (ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) {
-      // P/B 帧等待 I 帧时可能暂时失败，此处保持静默。
-    }
-    return QImage();
+QImage HevcDecoder::decodeAccessUnit(const QByteArray &data, bool skipPresentation) {
+  QMutexLocker locker(&m_mutex);
+  QScopedValueRollback<bool> guard(m_skipPresentation, skipPresentation);
+  if (!m_initialized || data.isEmpty() || data.size() > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)
+    return {};
+  QElapsedTimer timer;
+  timer.start();
+  QImage image;
+  processUnit(reinterpret_cast<const uint8_t *>(data.constData()), int(data.size()), image);
+  if (!image.isNull()) {
+    m_lastDecodeTimeMs = timer.nsecsElapsed() / 1e6;
+    m_totalDecodeTimeMs += m_lastDecodeTimeMs;
+    ++m_decodeSampleCount;
   }
-
-  QImage resultImage;
-
-  // 尝试获取所有可用的解码帧
-  while (true) {
-    ret = avcodec_receive_frame(m_codecContext, m_frame);
-    if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
-      break; // 需要更多数据或已结束
-    }
-    if (ret < 0) {
-      break; // 解码错误
-    }
-
-    // 解码成功！
-    m_decodedFrameCount++;
-    resultImage = convertToQImage(m_frame);
-
-    if (!resultImage.isNull()) {
-      emit frameDecoded(resultImage);
-    }
-  }
-
-  return resultImage;
+  return image;
 }
 
-// --- 刷新解码器 ---
+void HevcDecoder::processUnit(const uint8_t *data, int size, QImage &latest) {
+  bool irap = false;
+  int sets = 0;
+  for (int pos = 0; pos < size;) {
+    const int n = prefix(data + pos, size - pos);
+    if (!n) {
+      ++pos;
+      continue;
+    }
+    if (size - pos < n + 2)
+      return;
+    const int type = (data[pos + n] >> 1) & 63;
+    if (type <= 31) {
+      irap = type >= 16 && type <= 21;
+      break;
+    }
+    int end = pos + n + 2;
+    while (end < size && !prefix(data + end, size - end))
+      ++end;
+    if (type >= 32 && type <= 34) {
+      auto &cache = type == 32 ? m_vps : (type == 33 ? m_sps : m_pps);
+      cache = QByteArray(reinterpret_cast<const char *>(data + pos), end - pos);
+      sets |= 1 << (type - 32);
+    }
+    pos = end;
+  }
+
+  // 切换解码器后不能沿用旧设备的参考帧。
+  while (m_initialized) {
+    if (m_needKeyframe && !irap)
+      return;
+    QByteArray headers;
+    if (m_needKeyframe && sets != 7)
+      headers = m_vps + m_sps + m_pps;
+    av_packet_unref(m_packet);
+    if (headers.size() > INT_MAX - size ||
+        av_new_packet(m_packet, size + int(headers.size())) < 0) {
+      qWarning() << "[VideoDecoder] packet allocation failed";
+      return;
+    }
+    if (!headers.isEmpty())
+      std::memcpy(m_packet->data, headers.constData(), headers.size());
+    std::memcpy(m_packet->data + headers.size(), data, size);
+    const int before = m_decodedFrameCount;
+    QString step;
+    const int err = submit(m_packet, latest, step);
+    av_packet_unref(m_packet);
+    if (err >= 0) {
+      m_needKeyframe = false;
+      return;
+    }
+    const auto reason = (m_formatRejected ? QStringLiteral("get_format") : step)
+                        + " " + ffError(err);
+    if (m_backend == Backend::Software ||
+        (!m_formatRejected && err == AVERROR_INVALIDDATA && ++m_badPackets < 3)) {
+      qWarning().noquote() << "[VideoDecoder]" << backendName() << reason << "wait IRAP";
+      avcodec_flush_buffers(m_codecContext);
+      m_needKeyframe = true;
+      return;
+    }
+    if (!fallback(reason) || !irap || before != m_decodedFrameCount)
+      return;
+  }
+}
+
+int HevcDecoder::submit(AVPacket *packet, QImage &latest, QString &step) {
+  // 硬解是异步的。这里测量 FFmpeg 调用耗时，GPU 同步等待可能落在下载阶段。
+  auto send = [&] {
+    QElapsedTimer timer;
+    timer.start();
+    const int result = avcodec_send_packet(m_codecContext, packet);
+    m_times.codecNs += timer.nsecsElapsed();
+    return result;
+  };
+  int err = send();
+  if (err == AVERROR(EAGAIN)) {
+    err = receive(latest, step);
+    if (err < 0)
+      return err;
+    err = send();
+  }
+  step = "avcodec_send_packet";
+  if (err == AVERROR_EOF && !packet)
+    return 0;
+  if (err < 0)
+    return err;
+  return receive(latest, step);
+}
+
+int HevcDecoder::receive(QImage &latest, QString &step) {
+  for (;;) {
+    step = "avcodec_receive_frame";
+    QElapsedTimer timer;
+    timer.start();
+    int err = avcodec_receive_frame(m_codecContext, m_frame);
+    m_times.codecNs += timer.nsecsElapsed();
+    if (err == AVERROR(EAGAIN) || err == AVERROR_EOF)
+      return 0;
+    if (err < 0)
+      return err;
+    ++m_times.frames;
+    m_times.backend.store(backendName());
+    // FFmpeg has already updated its reference pictures. Suppress only the
+    // expensive download and RGB conversion of an obsolete display image.
+    if (m_skipPresentation) {
+      ++m_times.skipped;
+      m_badPackets = 0;
+      av_frame_unref(m_frame);
+      continue;
+    }
+    AVFrame *src = m_frame;
+    if (m_backend != Backend::Software) {
+      step = "hardware frame mismatch";
+      if (!m_frame->hw_frames_ctx || m_frame->format != m_hwFormat) {
+        av_frame_unref(m_frame);
+        return AVERROR(EINVAL);
+      }
+      step = "av_hwframe_transfer_data";
+      if (!m_downloadPool || m_downloadPool->data != m_frame->hw_frames_ctx->data ||
+          m_download->width != m_frame->width || m_download->height != m_frame->height ||
+          !av_frame_is_writable(m_download)) {
+        av_frame_unref(m_download);
+        av_buffer_unref(&m_downloadPool);
+        m_downloadPool = av_buffer_ref(m_frame->hw_frames_ctx);
+      }
+      timer.start();
+      err = av_hwframe_transfer_data(m_download, m_frame, 0);
+      m_times.downloadNs += timer.nsecsElapsed();
+      if (err < 0) {
+        av_frame_unref(m_frame);
+        return err;
+      }
+      m_download->colorspace = m_frame->colorspace;
+      m_download->color_range = m_frame->color_range;
+      src = m_download;
+    }
+    step = "convertToQImage";
+    timer.start();
+    const auto image = convertToQImage(src);
+    m_times.convertNs += timer.nsecsElapsed();
+    av_frame_unref(m_frame);
+    if (image.isNull())
+      return AVERROR_EXTERNAL;
+    latest = image;
+    recordFrame(image);
+  }
+}
+
+void HevcDecoder::recordFrame(const QImage &image) {
+  ++m_decodedFrameCount;
+  m_badPackets = 0;
+  if (!m_confirmed) {
+    m_confirmed = true;
+    qInfo().noquote().nospace()
+        << "[VideoDecoder] codec=HEVC resolution=" << image.width() << "x" << image.height()
+        << " backend=" << backendName() << " device=" << deviceName(m_codecContext->hw_device_ctx)
+        << " hardware_active=" << (m_backend != Backend::Software ? "true" : "false");
+  }
+  ++m_times.outputs;
+  emit frameDecoded(image);
+}
 
 void HevcDecoder::flush() {
   QMutexLocker locker(&m_mutex);
-
-  if (!m_initialized) {
+  if (!m_initialized)
     return;
-  }
-
-  // 发送空包刷新
-  avcodec_send_packet(m_codecContext, nullptr);
-
-  while (true) {
-    int ret = avcodec_receive_frame(m_codecContext, m_frame);
-    if (ret < 0) {
-      break;
-    }
-
-    m_decodedFrameCount++;
-    QImage image = convertToQImage(m_frame);
-    if (!image.isNull()) {
-      emit frameDecoded(image);
-    }
-  }
+  uint8_t *unit = nullptr;
+  int size = 0;
+  QImage latest;
+  if (av_parser_parse2(m_parser, m_codecContext, &unit, &size, nullptr, 0,
+                       AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0) >= 0 && size > 0)
+    processUnit(unit, size, latest);
+  if (!m_initialized)
+    return;
+  QString step;
+  const int err = submit(nullptr, latest, step);
+  if (err < 0)
+    fallback(step + " " + ffError(err));
+  if (m_initialized)
+    resetLocked();
 }
 
 void HevcDecoder::resetStreamState() {
   QMutexLocker locker(&m_mutex);
-
-  if (!m_initialized) {
-    return;
-  }
-
-  avcodec_flush_buffers(m_codecContext);
-
-  if (m_packet) {
-    av_packet_unref(m_packet);
-  }
-
-  if (m_parser) {
-    av_parser_close(m_parser);
-    m_parser = av_parser_init(m_codec->id);
-    if (!m_parser) {
-      qCritical() << "HevcDecoder: 重建解析器失败";
-      emit decodingError("Failed to recreate parser after transport discontinuity");
-      return;
-    }
-  }
-
-  m_needKeyframe = true;
-
-  // 重新注入缓存的参数集，避免解码器因缺少 VPS/SPS/PPS 而报错。
-  auto injectParamSet = [this](const QByteArray &nal) {
-    if (nal.isEmpty())
-      return;
-    AVPacket *pkt = av_packet_alloc();
-    if (pkt && av_new_packet(pkt, nal.size()) >= 0) {
-      memcpy(pkt->data, nal.constData(), nal.size());
-      avcodec_send_packet(m_codecContext, pkt);
-      av_packet_free(&pkt);
-    }
-  };
-  injectParamSet(m_vps);
-  injectParamSet(m_sps);
-  injectParamSet(m_pps);
-
-  qWarning() << "HevcDecoder: 检测到上游断流/丢帧，已重置解码流状态，等待下一关键帧"
-             << "vps_cached=" << !m_vps.isEmpty()
-             << "sps_cached=" << !m_sps.isEmpty()
-             << "pps_cached=" << !m_pps.isEmpty();
+  if (m_initialized)
+    resetLocked();
 }
 
-// 判断带起始码的 Annex-B NAL 单元是否为 IRAP 关键帧，或是否为等待
-// 关键帧期间仍需放行的 VPS、SPS、PPS 参数集。
-bool HevcDecoder::isHevcKeyframeOrParamSet(const uint8_t *data, int size) {
-  int nalType = extractHevcNalType(data, size);
-  if (nalType < 0)
-    return false;
-  // IRAP 类型范围为 BLA_W_LP(16) 到 CRA_NUT(21)。
-  if (nalType >= 16 && nalType <= 21)
-    return true;
-  // 参数集和分隔单元必须放行，解码器初始化会用到它们。
-  if (nalType == 32 || nalType == 33 || nalType == 34 || // VPS, SPS, PPS
-      nalType == 35 || // AUD
-      nalType == 39 || nalType == 40) // SEI
-    return true;
-  return false;
+void HevcDecoder::resetLocked() {
+  avcodec_flush_buffers(m_codecContext);
+  av_packet_unref(m_packet);
+  av_parser_close(m_parser);
+  m_parser = av_parser_init(m_codec->id);
+  if (!m_parser) {
+    cleanup();
+    qCritical() << "[VideoDecoder] parser reset failed";
+    return;
+  }
+  ++m_times.resets;
+  m_needKeyframe = true;
 }
 
 // --- 格式转换 ---
+
+#if defined(__SSE2__) || defined(_M_X64)
+namespace {
+// Limited-range BT.601, matching swscale's default matrix. Eight pixels at a
+// time with signed 32-bit accumulators and saturation only at the final pack.
+void nv12ToRgbx(const AVFrame *src, QImage &dst) {
+  const auto zero = _mm_setzero_si128();
+  const auto coeff = [](short a, short b) {
+    return _mm_set_epi16(b, a, b, a, b, a, b, a);
+  };
+  const auto red = coeff(0, 409), green = coeff(-100, -208), blue = coeff(516, 0);
+  const auto luma = coeff(298, 128);
+  for (int row = 0; row < src->height; ++row) {
+    const auto *y = src->data[0] + row * src->linesize[0];
+    const auto *uv = src->data[1] + (row / 2) * src->linesize[1];
+    auto *out = dst.scanLine(row);
+    for (int x = 0; x < src->width; x += 8) {
+      const auto load8 = [&](const uint8_t *p) {
+        return _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(p)), zero);
+      };
+      const auto yy = _mm_sub_epi16(load8(y+x), _mm_set1_epi16(16));
+      const auto chroma = _mm_sub_epi16(load8(uv+x), _mm_set1_epi16(128));
+      const auto a = _mm_madd_epi16(_mm_unpacklo_epi16(yy, _mm_set1_epi16(1)), luma);
+      const auto b = _mm_madd_epi16(_mm_unpackhi_epi16(yy, _mm_set1_epi16(1)), luma);
+      const auto channel = [&](__m128i matrix) {
+        const auto c = _mm_madd_epi16(chroma, matrix);
+        const auto lo = _mm_add_epi32(a, _mm_unpacklo_epi32(c, c));
+        const auto hi = _mm_add_epi32(b, _mm_unpackhi_epi32(c, c));
+        const auto packed = _mm_packs_epi32(_mm_srai_epi32(lo, 8), _mm_srai_epi32(hi, 8));
+        return _mm_packus_epi16(packed, packed);
+      };
+      const auto rg = _mm_unpacklo_epi8(channel(red), channel(green));
+      const auto ba = _mm_unpacklo_epi8(channel(blue), _mm_set1_epi8(-1));
+      auto *target = reinterpret_cast<__m128i *>(out + 4*x);
+      _mm_storeu_si128(target, _mm_unpacklo_epi16(rg, ba));
+      _mm_storeu_si128(target+1, _mm_unpackhi_epi16(rg, ba));
+    }
+  }
+}
+} // namespace
+#endif
 
 QImage HevcDecoder::convertToQImage(AVFrame *frame) {
   if (!frame || frame->width <= 0 || frame->height <= 0) {
@@ -391,28 +562,44 @@ QImage HevcDecoder::convertToQImage(AVFrame *frame) {
     return QImage();
   }
 
-  // 检查尺寸或像素格式是否变化。Linux/FFmpeg 下同一分辨率可能在
-  // yuv420p/nv12/yuvj420p 等格式间变化，不能只按 codecContext->pix_fmt 建 sws。
-  if (frame->width != m_width || frame->height != m_height ||
-      sourceFormat != m_pixelFormat) {
+  // Reuse only detached storage. The GUI or a recorder may still own any
+  // previous frame, in which case a new buffer must be used.
+  QImage scratch;
+  QImage *target = &scratch;
+  const QSize size(frame->width, frame->height);
+  for (auto &slot : m_rgbPool) {
+    if (slot.isNull() || slot.isDetached()) {
+      target = &slot;
+      break;
+    }
+  }
+  QImage &image = *target;
+  if (image.size() != size)
+    image = QImage(size, QImage::Format_RGBX8888);
+  if (image.isNull())
+    return {};
+#if defined(__SSE2__) || defined(_M_X64)
+  if (sourceFormat == AV_PIX_FMT_NV12 && frame->width % 8 == 0 &&
+      frame->height % 2 == 0 && frame->data[0] && frame->data[1] &&
+      frame->linesize[0] >= frame->width && frame->linesize[1] >= frame->width &&
+      frame->color_range != AVCOL_RANGE_JPEG &&
+      (frame->colorspace == AVCOL_SPC_UNSPECIFIED || frame->colorspace == AVCOL_SPC_BT470BG ||
+       frame->colorspace == AVCOL_SPC_SMPTE170M)) {
+    nv12ToRgbx(frame, image);
+    return image;
+  }
+#endif
+  if (!m_swsContext || m_width != frame->width || m_height != frame->height ||
+      m_pixelFormat != sourceFormat)
     updateSwsContext(frame->width, frame->height, sourceFormat);
-  }
-
-  if (!m_swsContext) {
-    return QImage();
-  }
-
-  // 直接把 sws_scale 输出写入 QImage 自有内存，避免 m_rgbBuffer -> image.copy() 二次拷贝
-  QImage image(m_width, m_height, QImage::Format_RGB32);
-  if (image.isNull()) {
-    return QImage();
-  }
-
+  if (!m_swsContext)
+    return {};
   uint8_t *dstData[4] = {image.bits(), nullptr, nullptr, nullptr};
   int dstLinesize[4] = {static_cast<int>(image.bytesPerLine()), 0, 0, 0};
 
-  sws_scale(m_swsContext, frame->data, frame->linesize, 0, frame->height,
-            dstData, dstLinesize);
+  if (sws_scale(m_swsContext, frame->data, frame->linesize, 0, frame->height,
+            dstData, dstLinesize) != frame->height)
+    return {};
 
   return image;
 }
@@ -424,10 +611,6 @@ void HevcDecoder::updateSwsContext(int width, int height,
     sws_freeContext(m_swsContext);
     m_swsContext = nullptr;
   }
-  if (m_rgbBuffer) {
-    av_free(m_rgbBuffer);
-    m_rgbBuffer = nullptr;
-  }
 
   m_width = width;
   m_height = height;
@@ -435,7 +618,7 @@ void HevcDecoder::updateSwsContext(int width, int height,
 
   // 创建新的转换上下文
   m_swsContext = sws_getContext(m_width, m_height, m_pixelFormat,
-                                m_width, m_height, AV_PIX_FMT_BGRA,
+                                m_width, m_height, AV_PIX_FMT_RGBA,
                                 SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
 
   if (!m_swsContext) {
@@ -454,17 +637,14 @@ void HevcDecoder::cleanup() {
     sws_freeContext(m_swsContext);
     m_swsContext = nullptr;
   }
-  if (m_rgbBuffer) {
-    av_free(m_rgbBuffer);
-    m_rgbBuffer = nullptr;
-  }
   if (m_frame) {
     av_frame_free(&m_frame);
     m_frame = nullptr;
   }
-  if (m_frameRGB) {
-    av_frame_free(&m_frameRGB);
-    m_frameRGB = nullptr;
+  av_buffer_unref(&m_downloadPool);
+  if (m_download) {
+    av_frame_free(&m_download);
+    m_download = nullptr;
   }
   if (m_packet) {
     av_packet_free(&m_packet);
@@ -501,6 +681,7 @@ bool HevcDecoder::initialize() {
 }
 
 QImage HevcDecoder::decode(const QByteArray &) { return QImage(); }
+QImage HevcDecoder::decodeAccessUnit(const QByteArray &, bool) { return {}; }
 
 void HevcDecoder::flush() {}
 

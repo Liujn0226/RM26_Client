@@ -12,6 +12,7 @@
 
 #include "../network/VideoReceiver.h"
 
+class QQuickWidget;
 class QPaintEvent;
 class QThread;
 
@@ -21,6 +22,7 @@ class QWebEngineView;
 #endif
 
 namespace RM {
+class VideoSurface;
 
 /**
  * @brief 视频背景模拟控件
@@ -35,6 +37,7 @@ public:
   explicit VideoBackgroundWidget(QWidget *parent = nullptr);
   ~VideoBackgroundWidget();
 
+  void enableTextureRendering();
   void setNoiseLevel(int level);      // 0-100
   void setSignalQuality(int quality); // 0-100
   void setInterference(bool enabled);
@@ -134,18 +137,27 @@ private:
   };
   QMutex m_inboxMutex;
   IncomingFrame m_inbox;
+  qint64 m_requestStartUs = 0, m_guiWakeUs = 0;
+  qint64 m_lastWakeDelayUs = 0, m_lastSyncDelayUs = 0;
   bool m_wakeQueued = false;
+  bool m_updateRequested = false;
+  qint64 m_previousPaintMonoMs = 0;
+  friend class VideoSurface;
+  friend class UploadSurface;
+  QWidget *m_textureView = nullptr;
+  VideoSurface *m_surface = nullptr;
+  void requestTextureFrame();
+  void refreshRenderer();
+  void fallbackToRaster();
+  void finishPaint(qint64 elapsedNs);
   void adoptLatestFrame();
   void generateNoise();
   void drawInterference(QPainter &painter);
   void drawGrid(QPainter &painter);
-  void refreshScaledFrameLocked();
-  void schedulePresent(qint64 nowMs);
 
   QTimer *m_updateTimer;
   QImage m_noiseImage;
   QImage m_currentFrame; // 当前视频帧
-  QImage m_scaledFrame;  // 当前用于绘制的缩放后帧
   mutable QMutex m_imageMutex;
   QThread *m_videoThread;
   VideoReceiver *m_videoReceiver;
@@ -187,7 +199,6 @@ private:
   double m_lastPacketToPresentMs;
   double m_totalPacketToPresentMs;
   quint64 m_packetToPresentSamples;
-  QSize m_scaledFrameTargetSize;
 
 #ifdef RM_HAS_WEBENGINE
   QWebEngineView *m_webView;

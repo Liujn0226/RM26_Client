@@ -407,6 +407,16 @@ endif()
 
 # 创建静态库
 add_library(RoboMasterClientLib STATIC ${SOURCES} ${HEADERS})
+# QRhi headers are optional and version-specific. Limit their use to this TU.
+if(WIN32 AND Qt6_VERSION VERSION_GREATER_EQUAL 6.7)
+    find_package(Qt6GuiPrivate QUIET)
+    if(TARGET Qt6::GuiPrivate)
+        set_property(SOURCE src/widgets/VideoBackgroundWidget.cpp APPEND PROPERTY
+            INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:Qt6::GuiPrivate,INTERFACE_INCLUDE_DIRECTORIES>")
+        set_property(SOURCE src/widgets/VideoBackgroundWidget.cpp APPEND PROPERTY
+            COMPILE_DEFINITIONS RM_HAS_RHI_WIDGET)
+    endif()
+endif()
 if(TARGET validate_assets)
     add_dependencies(RoboMasterClientLib validate_assets)
 endif()
@@ -509,8 +519,13 @@ set_target_properties(RoboMasterClient2025 PROPERTIES
 )
 
 # 构建后将声音资源和运行配置复制到可执行文件目录。
+# Avoid overwriting unchanged media held open by a running client.
+set(RM26_COPY_SOUNDS copy_directory)
+if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.26)
+    set(RM26_COPY_SOUNDS copy_directory_if_different)
+endif()
 add_custom_command(TARGET RoboMasterClient2025 POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
+    COMMAND ${CMAKE_COMMAND} -E ${RM26_COPY_SOUNDS}
     ${CMAKE_CURRENT_SOURCE_DIR}/resources/sounds
     $<TARGET_FILE_DIR:RoboMasterClient2025>/resources/sounds
     COMMENT "Copying sound resources to output directory"

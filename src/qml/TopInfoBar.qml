@@ -61,6 +61,9 @@ Item {
     readonly property bool blueInvincibleEffective: blueInvincible || !blueOutpostDestroyed
 
     property bool showPerformanceOverlay: false
+    property real videoDecodeFps: 0
+    property real videoPaintFps: 0
+    property string videoBackend: ""
     property bool showOccupationHints: false
     property double redOccupationProgress: 0.0
     property int redOccupationTime: 0
@@ -79,6 +82,9 @@ Item {
     // === 帧率显示 ===
     FpsDisplay {
         visible: root.showPerformanceOverlay
+        backend: root.videoBackend
+        decodeFps: root.videoDecodeFps
+        paintFps: root.videoPaintFps
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.leftMargin: 10
@@ -262,6 +268,7 @@ Item {
                     maxHealth: root.redBaseMaxHP
                     isBlue: false
                     invincible: root.redInvincibleEffective
+                    pulseShield: root.videoPaintFps <= 0
                 }
 
                 OutpostStatusBadge {
@@ -483,6 +490,7 @@ Item {
                     maxHealth: root.blueBaseMaxHP
                     isBlue: true
                     invincible: root.blueInvincibleEffective
+                    pulseShield: root.videoPaintFps <= 0
                 }
 
                 OutpostStatusBadge {

@@ -30,7 +30,10 @@
 #ifndef HEVCDECODER_H
 #define HEVCDECODER_H
 
+#include <array>
+#include <atomic>
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QImage>
 #include <QMutex>
 #include <QMutexLocker>
@@ -41,12 +44,19 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
-#include <libavutil/imgutils.h>
+#include <libavutil/hwcontext.h>
 #include <libswscale/swscale.h>
 }
 #endif
 
 namespace RM {
+
+// The receiver samples these counters on its own clock, even during recovery.
+struct VideoDecodeCounters {
+  std::atomic<qint64> codecNs{0}, downloadNs{0}, convertNs{0};
+  std::atomic<int> frames{0}, skipped{0}, outputs{0}, resets{0};
+  std::atomic<const char *> backend{"--"};
+};
 
 #if defined(RM_ENABLE_FFMPEG)
 /**
@@ -75,6 +85,9 @@ public:
    * @note 连续调用此方法喂入数据，解码器内部维护状态
    */
   QImage decode(const QByteArray &data);
+  // UDP 已给出完整帧边界，直接提交一个 Annex-B access unit。
+  QImage decodeAccessUnit(const QByteArray &data, bool skipPresentation = false);
+  VideoDecodeCounters &counters() { return m_times; }
 
   /**
    * @brief 刷新解码器，获取剩余帧
@@ -116,14 +129,27 @@ private:
   AVCodecContext *m_codecContext; ///< 解码器上下文（维护状态）
   AVCodecParserContext *m_parser; ///< 码流解析器（解析 NAL 边界）
   AVFrame *m_frame;               ///< 解码后的帧
-  AVFrame *m_frameRGB;            ///< RGB 帧
+  AVFrame *m_download;            ///< 硬件帧下载到内存后的图像
   AVPacket *m_packet;             ///< 解码数据包
   SwsContext *m_swsContext;       ///< YUV -> RGB 转换器
-  uint8_t *m_rgbBuffer;           ///< RGB 缓冲区
+
+  friend class TestHevcDecoder;
+  enum class Backend { D3D11VA, DXVA2, Software };
+  Backend m_backend = Backend::Software;
+  Backend m_preferred = Backend::D3D11VA;
+  AVPixelFormat m_hwFormat = AV_PIX_FMT_NONE;
+  bool m_formatRejected = false;
+  bool m_confirmed = false;
+  VideoDecodeCounters m_times;
+  bool m_skipPresentation = false;
+  std::array<QImage, 3> m_rgbPool;
+  // Keep the source pool alive while reusing the associated transfer buffer.
+  AVBufferRef *m_downloadPool = nullptr;
+  int m_badPackets = 0;
 
   // 状态
   bool m_initialized;
-  bool m_needKeyframe = false; // 重置后保持为真，直到收到下一帧 IRAP。
+  bool m_needKeyframe = true; // 重置后保持为真，直到收到下一帧 IRAP。
   int m_decodedFrameCount;
   int m_width;
   int m_height;
@@ -141,11 +167,18 @@ private:
   mutable QMutex m_mutex;
 
   // 内部方法
-  QImage decodePacket();
+  const char *backendName() const;
+  bool openBackend(Backend first);
+  bool fallback(const QString &reason);
+  static AVPixelFormat selectFormat(AVCodecContext *, const AVPixelFormat *);
+  void processUnit(const uint8_t *data, int size, QImage &latest);
+  int submit(AVPacket *packet, QImage &latest, QString &step);
+  int receive(QImage &latest, QString &step);
+  void recordFrame(const QImage &image);
+  void resetLocked();
   QImage convertToQImage(AVFrame *frame);
   void updateSwsContext(int width, int height, AVPixelFormat sourceFormat);
   void cleanup();
-  static bool isHevcKeyframeOrParamSet(const uint8_t *data, int size);
 };
 #else
 class HevcDecoder : public QObject {
@@ -157,11 +190,16 @@ public:
 
   bool initialize();
   QImage decode(const QByteArray &data);
+  // UDP 已给出完整帧边界，直接提交一个 Annex-B access unit。
+  QImage decodeAccessUnit(const QByteArray &data, bool skipPresentation = false);
+  VideoDecodeCounters &counters() { return m_times; }
   void flush();
   void resetStreamState();
 
   bool isInitialized() const;
   int getDecodedFrameCount() const;
+private:
+  VideoDecodeCounters m_times;
 
 signals:
   void frameDecoded(const QImage &image);

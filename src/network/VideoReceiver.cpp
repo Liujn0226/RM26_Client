@@ -65,7 +65,7 @@ QString runtimeLogFields() {
 }
 
 bool verboseVideoLogEnabled() {
-  static const bool enabled = qEnvironmentVariableIsSet("RM_VERBOSE_VIDEO_LOG");
+  static const bool enabled = qEnvironmentVariableIntValue("RM_VERBOSE_VIDEO_LOG") == 1;
   return enabled;
 }
 
@@ -151,7 +151,7 @@ VideoReceiver::VideoReceiver(QObject *parent)
       m_totalTimeoutFrames(0), m_totalGapEvents(0),
       m_transportDiscontinuityStreak(0),
       m_waitingForKeyframeRecovery(false), m_listening(false),
-      m_listeningPort(0), m_hevcDecoder(new HevcDecoder(this)),
+      m_listeningPort(0), m_hevcDecoder(new HevcDecoder),
       m_h264Decoder(new H264Decoder(this)) {
   // 避免继承环境里的 HTTP/SOCKS 代理，UDP socket 绑定时会直接失败。
   m_udpSocket->setProxy(QNetworkProxy::NoProxy);
@@ -170,10 +170,18 @@ VideoReceiver::VideoReceiver(QObject *parent)
   m_cleanupTimer->setInterval(50);
   connect(m_cleanupTimer, &QTimer::timeout, this, &VideoReceiver::cleanupOldFrames);
 
-  // 初始化 HEVC 解码器
-  if (!m_hevcDecoder->initialize()) {
-    qWarning() << "VideoReceiver: HEVC 解码器初始化失败";
-  }
+  m_decodeThread = new QThread(this);
+  m_decodeThread->setObjectName(QStringLiteral("rm26-hevc-decode"));
+  m_hevcDecoder->moveToThread(m_decodeThread);
+  connect(m_decodeThread, &QThread::finished, m_hevcDecoder, &QObject::deleteLater);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+  m_decodeThread->setServiceLevel(QThread::QualityOfService::High);
+#endif
+  m_decodeThread->start(QThread::HighPriority);
+  QMetaObject::invokeMethod(m_hevcDecoder, [decoder = m_hevcDecoder] {
+    if (!decoder->initialize())
+      qWarning() << "VideoReceiver: HEVC initialization failed";
+  }, Qt::QueuedConnection);
 
   // 初始化 H.264 解码器
   if (m_h264Decoder) {
@@ -196,6 +204,8 @@ VideoReceiver::VideoReceiver(QObject *parent)
  */
 VideoReceiver::~VideoReceiver() {
   stopListening();
+  m_decodeThread->quit();
+  m_decodeThread->wait();
 }
 
 // --- 连接控制 ---
@@ -230,10 +240,19 @@ bool VideoReceiver::startListening(quint16 port) {
             : 8 * 1024 * 1024;
     m_udpSocket->setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption,
                                  receiveBufferBytes);
+    m_lastPacketMs = 0;
+    m_lastComputedFps = 0.0;
     m_listening.store(true, std::memory_order_relaxed);
     m_listeningPort.store(m_udpSocket->localPort(), std::memory_order_relaxed);
+    samplePerformance(true);
     m_cleanupTimer->start();
-    m_datagramLogger.startSession(m_udpSocket->localPort());
+    // Explicit 0 disables per-packet I/O even during verbose frame diagnostics.
+    const bool logHeaders = qEnvironmentVariableIsSet("RM_VIDEO_DATAGRAM_LOG")
+                                ? qEnvironmentVariableIntValue("RM_VIDEO_DATAGRAM_LOG") == 1
+                                : verboseVideoLogEnabled();
+    m_logDatagrams = logHeaders && m_datagramLogger.startSession(m_udpSocket->localPort());
+    qInfo().nospace() << "[VideoLog] verbose=" << verboseVideoLogEnabled()
+                      << " datagrams=" << m_logDatagrams;
     qDebug() << "VideoReceiver: 正在监听端口" << port << "(官方协议格式)";
     return true;
   }
@@ -251,13 +270,24 @@ bool VideoReceiver::startListening(quint16 port) {
  */
 void VideoReceiver::stopListening() {
   m_cleanupTimer->stop();
+  setVideoOnline(false);
+  if (m_listening.exchange(false)) {
+    {
+      QMutexLocker lock(&m_decodeMutex);
+      m_decodeQueue.clear();
+      m_waitForIrap = false;
+    }
+    // 等正在解码的最后一帧退出后再清空显示区，防止重绑后出现旧画面。
+    QMetaObject::invokeMethod(m_hevcDecoder, &HevcDecoder::resetStreamState,
+                              Qt::BlockingQueuedConnection);
+    samplePerformance(true);
+  }
   resetAssembly();
   m_datagramLogger.stopSession();
-  if (m_udpSocket->isOpen()) {
+  if (m_udpSocket->isOpen() || m_udpSocket->state() == QAbstractSocket::BoundState) {
     m_udpSocket->close();
     qDebug() << "VideoReceiver: 已停止监听";
   }
-  m_listening.store(false, std::memory_order_relaxed);
   m_listeningPort.store(0, std::memory_order_relaxed);
 }
 
@@ -278,11 +308,14 @@ void VideoReceiver::resetAssembly() {
  * @brief UDP 数据就绪处理
  */
 void VideoReceiver::onReadyRead() {
-  // 单次处理有界。只限制每轮工作量，不从已组装队列中任意丢 HEVC 参考帧。
+  // 每轮限制读取量，避免持续流量饿死清理定时器和停止请求。
+  if (!m_listening.load())
+    return;
+  QByteArray datagram;
+  datagram.reserve(VIDEO_PACKET_LIMIT);
   int budget = 256;
   while (budget-- > 0 && m_udpSocket->hasPendingDatagrams()) {
     // 读取数据报
-    QByteArray datagram;
     const qint64 size = m_udpSocket->pendingDatagramSize();
     if (size < 0)
       break;
@@ -296,7 +329,8 @@ void VideoReceiver::onReadyRead() {
     if (m_udpSocket->readDatagram(datagram.data(), size) != size)
       break;
     const qint64 packetReceivedMs = QDateTime::currentMSecsSinceEpoch();
-    m_datagramLogger.logDatagram(datagram, m_udpSocket->localPort());
+    if (m_logDatagrams)
+      m_datagramLogger.logDatagram(datagram, m_udpSocket->localPort());
 
     // 更新字节统计
     m_totalPacketsReceived.fetch_add(1, std::memory_order_relaxed);
@@ -304,19 +338,26 @@ void VideoReceiver::onReadyRead() {
                                    std::memory_order_relaxed);
     m_bytesInLastSecond.fetch_add(static_cast<quint64>(datagram.size()),
                                   std::memory_order_relaxed);
-    m_lastPacketMs.store(packetReceivedMs, std::memory_order_relaxed);
+    const auto prevPacketMs = m_lastPacketMs.exchange(packetReceivedMs);
+    if (!prevPacketMs || packetReceivedMs - prevPacketMs > 1000) {
+      m_lastStatsTime = packetReceivedMs;
+      m_framesInLastSecond = 0;
+      m_bytesInLastSecond = datagram.size();
+    }
 
     // 处理数据包
     processPacket(datagram, packetReceivedMs);
   }
 
-  // 清理超时未完成的帧
-  cleanupOldFrames();
-
   QVector<AssembledVideoFrame> completedFrames;
   completedFrames.swap(m_completedFrameQueue);
-  for (const AssembledVideoFrame &frame : completedFrames) {
-    decodeAssembledFrame(frame);
+  for (const auto &frame : std::as_const(completedFrames)) {
+    if (!m_listening.load())
+      break;
+    m_lastOnlineFrameMs = runtimeMonoMs();
+    setVideoOnline(true);
+    enqueueDecode(frame);
+    emit hevcDataReady(frame.frameId, frame.data);
   }
 
   if (m_udpSocket->hasPendingDatagrams())
@@ -568,8 +609,8 @@ AssembledVideoFrame VideoReceiver::assembleFrame(quint16 frameId) {
   if (verboseVideoLogEnabled()) {
     qDebug() << "VideoReceiver: 帧" << frameId
              << "组装完成，大小:" << completeData.size() << "字节";
+    logFrameSummary(frame, true, false, assembledMs);
   }
-  logFrameSummary(frame, true, false, assembledMs);
 
   assembled.valid = true;
   assembled.frameId = frameId;
@@ -581,7 +622,89 @@ AssembledVideoFrame VideoReceiver::assembleFrame(quint16 frameId) {
   return assembled;
 }
 
-void VideoReceiver::decodeAssembledFrame(const AssembledVideoFrame &frame) {
+// Only inspect Annex B headers during overload. The first VCL NAL determines
+// whether this access unit can start a new reference chain.
+static bool startsWithIrap(const QByteArray &bytes) {
+  for (qsizetype i = 0; i + 4 < bytes.size(); ++i) {
+    if (bytes[i] || bytes[i + 1] || bytes[i + 2] != 1)
+      continue;
+    const int type = (quint8(bytes[i + 3]) >> 1) & 63;
+    if (type <= 31)
+      return type >= 16 && type <= 21;
+  }
+  return false;
+}
+
+void VideoReceiver::enqueueDecode(AssembledVideoFrame frame) {
+  constexpr size_t limit = 8;
+  QMutexLocker lock(&m_decodeMutex);
+  if (!frame.valid && (m_waitForIrap || m_decodeQueue.size() >= limit))
+    return;
+  frame.queuedMs = runtimeMonoMs();
+  m_decodeQueue.push_back(std::move(frame));
+  if (m_waitForIrap || m_decodeQueue.size() > limit) {
+    // Keep the newest random access point and its dependent frames, if they fit.
+    size_t keep = m_decodeQueue.size();
+    for (size_t offset = 1; offset <= limit && offset <= m_decodeQueue.size(); ++offset) {
+      const auto index = m_decodeQueue.size() - offset;
+      if (startsWithIrap(m_decodeQueue[index].data)) {
+        keep = index;
+        break;
+      }
+    }
+    for (size_t i = 0; i < keep; ++i) {
+      if (m_decodeQueue.front().valid)
+        ++m_decodeQueueDrops;
+      m_decodeQueue.pop_front();
+    }
+    m_waitForIrap = m_decodeQueue.empty();
+    if (m_waitForIrap) {
+      m_waitingForKeyframeRecovery.store(true);
+      return;
+    }
+    m_decodeQueue.front().resetBefore = true;
+  }
+  if (m_decodeScheduled)
+    return;
+  m_decodeScheduled = true;
+  QMetaObject::invokeMethod(m_hevcDecoder, [this] { drainDecodeQueue(); },
+                            Qt::QueuedConnection);
+}
+
+void VideoReceiver::drainDecodeQueue() {
+  for (;;) {
+    AssembledVideoFrame frame;
+    bool behind = false;
+    {
+      QMutexLocker lock(&m_decodeMutex);
+      if (m_decodeQueue.empty()) {
+        m_decodeScheduled = false;
+        return;
+      }
+      behind = m_decodeQueue.size() >= 3 && m_decodeQueue.back().valid;
+      frame = std::move(m_decodeQueue.front());
+      m_decodeQueue.pop_front();
+    }
+    if (!frame.timeoutReason.isEmpty()) {
+      markTransportDiscontinuity(frame.timeoutReason);
+      continue;
+    }
+    if (frame.resetBefore) {
+      m_hevcDecoder->resetStreamState();
+      m_waitingForKeyframeRecovery.store(true);
+      qWarning() << "[VideoDecoder] queue overflow, resuming at IRAP, discarded="
+                 << decodeQueueDrops();
+    }
+    const auto now = runtimeMonoMs();
+    m_waitMs += now - frame.queuedMs;
+    ++m_dequeued;
+    const bool skip = behind && !frame.resetBefore && !frame.missingBefore &&
+                      !waitingForKeyframeRecovery() && now - m_lastOutputMonoMs < 50;
+    decodeAssembledFrame(frame, skip);
+  }
+}
+
+void VideoReceiver::decodeAssembledFrame(const AssembledVideoFrame &frame, bool skipPresentation) {
   if (!frame.valid || frame.data.isEmpty()) {
     return;
   }
@@ -593,13 +716,15 @@ void VideoReceiver::decodeAssembledFrame(const AssembledVideoFrame &frame) {
   if (frame.missingBefore)
     markTransportDiscontinuity(QStringLiteral("帧 %1 前缺少 %2 帧")
                                    .arg(frame.frameId).arg(frame.missingBefore));
-  emit hevcDataReady(frame.frameId, frame.data);
   if (m_hevcDecoder && m_hevcDecoder->isInitialized()) {
     const qint64 decodeStartMs = QDateTime::currentMSecsSinceEpoch();
     m_lastDecodeAttemptMs.store(decodeStartMs, std::memory_order_relaxed);
-    QImage image = m_hevcDecoder->decode(frame.data);
+    QImage image = m_hevcDecoder->decodeAccessUnit(frame.data, skipPresentation);
+    if (skipPresentation)
+      return;
     const qint64 decodeDoneMs = QDateTime::currentMSecsSinceEpoch();
-    qInfo().noquote()
+    if (verboseVideoLogEnabled()) {
+      qInfo().noquote()
         << QStringLiteral(
                "RM26_VIDEO_FRAME_TIMING %1 event_version=2 stage=decode "
                "frame_id=%2 first_packet_ms=%3 last_packet_ms=%4 "
@@ -627,10 +752,15 @@ void VideoReceiver::decodeAssembledFrame(const AssembledVideoFrame &frame) {
                .arg(decodeDoneMs - decodeStartMs)
                .arg(image.isNull() ? 0 : 1)
                .arg(frame.data.size());
+    }
     if (!image.isNull()) {
-      m_waitingForKeyframeRecovery.store(false, std::memory_order_relaxed);
+      {
+        QMutexLocker lock(&m_decodeMutex);
+        m_waitingForKeyframeRecovery.store(m_waitForIrap, std::memory_order_relaxed);
+      }
       m_transportDiscontinuityStreak.store(0, std::memory_order_relaxed);
       m_lastDecodedFrameMs.store(decodeDoneMs, std::memory_order_relaxed);
+      m_lastOutputMonoMs = runtimeMonoMs();
       emit imageReceivedTimed(frame.frameId, image, frame.firstPacketMs,
                               frame.lastPacketMs, frame.assembleStartMs,
                               frame.assembleDoneMs, decodeStartMs, decodeDoneMs);
@@ -639,7 +769,7 @@ void VideoReceiver::decodeAssembledFrame(const AssembledVideoFrame &frame) {
         qDebug() << "VideoReceiver: 帧" << frame.frameId << "HEVC 解码成功";
       }
     } else {
-      if (m_waitingForKeyframeRecovery.load(std::memory_order_relaxed)) {
+      if (verboseVideoLogEnabled() && m_waitingForKeyframeRecovery.load(std::memory_order_relaxed)) {
         qWarning() << "VideoReceiver: 帧" << frame.frameId
                    << "上游图传已出现丢帧/断流，当前等待关键帧恢复...";
       } else {
@@ -771,7 +901,63 @@ void VideoReceiver::resetHeroVideoStreamState() {
 /**
  * @brief 清理超时帧
  */
+void VideoReceiver::samplePerformance(bool clear) {
+  const auto now = runtimeMonoMs();
+  const auto elapsed = now - m_sampleStartMs;
+  if (!clear && elapsed < 1000)
+    return;
+  m_sampleStartMs = now;
+  const auto total = totalFramesAssembled();
+  const auto received = total - m_sampleAssembled;
+  m_sampleAssembled = total;
+  auto &c = m_hevcDecoder->counters();
+  const int frames = c.frames.exchange(0), out = c.outputs.exchange(0);
+  const int skipped = c.skipped.exchange(0), resets = c.resets.exchange(0);
+  const int painted = m_paints.exchange(0), dequeued = m_dequeued.exchange(0);
+  const auto wait = m_waitMs.exchange(0);
+  const auto peakGap = m_peakPaintGapMs.exchange(0);
+  const auto codec = c.codecNs.exchange(0), download = c.downloadNs.exchange(0);
+  const auto convert = c.convertNs.exchange(0), paint = m_paintNs.exchange(0);
+  const bool active = !clear && (received || frames || out || painted || dequeued || resets);
+  if (!active && !m_streamActive)
+    return;
+  m_streamActive = active;
+  if (clear) {
+    emit performanceUpdated(0, 0, {});
+    return;
+  }
+  size_t depth;
+  {
+    QMutexLocker lock(&m_decodeMutex);
+    depth = m_decodeQueue.size();
+  }
+  const auto fps = [elapsed](int n) { return n * 1000.0 / elapsed; };
+  const auto ms = [](qint64 ns, int n) { return ns / 1e6 / qMax(1, n); };
+  const auto backend = frames ? QString::fromLatin1(c.backend.load()) : QStringLiteral("--");
+  qInfo().noquote().nospace()
+      << "[VideoPerf] backend=" << backend << " receive_fps=" << fps(received)
+      << " decode_fps=" << fps(frames) << " output_fps=" << fps(out)
+      << " paint_fps=" << fps(painted) << " queue_size=" << depth
+      << " queue_wait_ms=" << double(wait) / qMax(1, dequeued)
+      << " codec_ms=" << ms(codec, frames) << " download_ms=" << ms(download, out)
+      << " convert_ms=" << ms(convert, out) << " paint_ms=" << ms(paint, painted)
+      << " max_paint_gap_ms=" << peakGap
+      << " skipped=" << skipped << " resets=" << resets
+      << " queue_drops=" << decodeQueueDrops() << " ui_drops=" << m_uiDrops.load();
+  emit performanceUpdated(fps(frames), fps(painted), active ? backend : QString());
+}
+
+void VideoReceiver::setVideoOnline(bool online) {
+  if (m_videoOnline == online)
+    return;
+  m_videoOnline = online;
+  emit videoOnlineChanged(online);
+}
+
 void VideoReceiver::cleanupOldFrames() {
+  if (m_videoOnline && runtimeMonoMs() - m_lastOnlineFrameMs >= 1500)
+    setVideoOnline(false);
+  samplePerformance();
   QString discontinuityReason;
   QMutexLocker locker(&m_mutex);
   const qint64 currentTime = runtimeMonoMs();
@@ -795,7 +981,9 @@ void VideoReceiver::cleanupOldFrames() {
 
   locker.unlock();
   if (!discontinuityReason.isEmpty()) {
-    markTransportDiscontinuity(discontinuityReason);
+    AssembledVideoFrame marker;
+    marker.timeoutReason = discontinuityReason;
+    enqueueDecode(std::move(marker));
   }
 }
 
@@ -814,7 +1002,7 @@ void VideoReceiver::updateStats() {
     double fps =
         framesInLastSecond * 1000.0 / (currentTime - lastStatsTime);
     m_lastComputedFps.store(fps, std::memory_order_relaxed);
-    double bitrate = bytesInLastSecond * 8.0 / 1024.0 / 1024.0; // Mbps
+    double bitrate = bytesInLastSecond * 0.008 / (currentTime - lastStatsTime); // Mbps
 
     QString stats =
         QString("[视频-官方协议] FPS: %1, 码率: %2 Mbps, 总帧数: %3")

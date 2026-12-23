@@ -908,9 +908,11 @@ void MainWindow::setupConnections() {
   });
   connect(m_gameData, &GameData::myRobotUpdated, this, [this]() {
     updateCurrentRobotPanel();
-    updateExchangeHintText(
-    );
-    syncSettingsPanelState();
+    // Robot telemetry also arrives when the hint is unchanged. Restacking
+    // sibling widgets on every tick invalidates the video composition.
+    const bool unavailable = !canOpenRemoteExchangePanel();
+    if (!m_exchangeHintVisualInitialized || m_exchangeHintVisualUnavailable != unavailable)
+      updateExchangeHintText();
   });
   connect(m_gameData, &GameData::gameResultReceived, this,
           &MainWindow::onGameResultReceived);
@@ -1178,36 +1180,26 @@ void MainWindow::setupConnections() {
     connect(root, SIGNAL(performanceSelectionChanged(int, int, int)), this,
             SLOT(onPerformanceSelectionChanged(int, int, int)));
   }
-  // 若1.5s内没有新帧 则判断为图传连接失败
-  if (!m_videoConnectionTimer) {
-    m_videoConnectionTimer = new QTimer(this);
-    m_videoConnectionTimer->setSingleShot(true);
-    m_videoConnectionTimer->setInterval(1500);
-    connect(m_videoConnectionTimer, &QTimer::timeout, this, [this]() {
-      if (m_qmlSettingsPanel && m_qmlSettingsPanel->rootObject()) {
-        m_qmlSettingsPanel->rootObject()->setProperty("isVideoConnected",
-                                                      false);
-      }
-    });
-  }
-
   // --- 视频统计 ---
   if (m_videoBackground && m_videoBackground->getVideoReceiver()) {
+    connect(m_videoBackground->getVideoReceiver(), &VideoReceiver::performanceUpdated,
+            this, [this](double decoded, double painted, const QString &backend) {
+              auto *bar = m_qmlTopInfoBar ? m_qmlTopInfoBar->rootObject() : nullptr;
+              if (!bar)
+                return;
+              bar->setProperty("videoDecodeFps", decoded);
+              bar->setProperty("videoPaintFps", painted);
+              bar->setProperty("videoBackend", backend);
+              bar->setProperty("showPerformanceOverlay", !backend.isEmpty());
+            });
     connect(m_videoBackground->getVideoReceiver(), &VideoReceiver::statsUpdated,
             m_debugLogWidget, &DebugLogWidget::logVideoStats);
 
-    // 只要收到并组装出合法 HEVC 帧，就认为图传链路在线（用于本地视频）。
-    connect(m_videoBackground->getVideoReceiver(),
-            &VideoReceiver::hevcDataReady, this,
-            [this](quint16, const QByteArray &data) {
-              if (!data.isEmpty() && m_qmlSettingsPanel &&
-                  m_qmlSettingsPanel->rootObject()) {
-                m_qmlSettingsPanel->rootObject()->setProperty(
-                    "isVideoConnected", true);
-              }
-              if (m_videoConnectionTimer) {
-                m_videoConnectionTimer->start();
-              }
+    // 由接收线程判断图传是否在线，无需把每帧压缩数据排到 GUI 线程。
+    connect(m_videoBackground->getVideoReceiver(), &VideoReceiver::videoOnlineChanged,
+            this, [this](bool online) {
+              if (m_qmlSettingsPanel && m_qmlSettingsPanel->rootObject())
+                m_qmlSettingsPanel->rootObject()->setProperty("isVideoConnected", online);
             });
 
     // 如果 NetworkManager 提供了 NetworkManager::customVideoPayloadReceived 信号，则把它连接到 VideoReceiver::feedH264Frame
@@ -1225,21 +1217,6 @@ void MainWindow::setupConnections() {
       connect(m_videoBackground->getVideoReceiver(), &VideoReceiver::imageReceivedH264,
               m_gameData, &GameData::onVideoFrameReceived, Qt::UniqueConnection);
     }
-  }
-
-  // 收到视频帧则将图传设置为已连接
-  if (m_videoBackground) {
-    connect(m_videoBackground, &VideoBackgroundWidget::frameUpdated, this,
-            [this](const QImage &frame) {
-              if (!frame.isNull() && m_qmlSettingsPanel &&
-                  m_qmlSettingsPanel->rootObject()) {
-                m_qmlSettingsPanel->rootObject()->setProperty(
-                    "isVideoConnected", true);
-              }
-              if (m_videoConnectionTimer) {
-                m_videoConnectionTimer->start();
-              }
-            });
   }
 
   // --- 模拟器连接 ---
@@ -1491,6 +1468,9 @@ void MainWindow::initializeLayout() {
   // 创建视频背景 (位于最底层)
   m_videoBackground = new VideoBackgroundWidget(m_centralWidget);
   m_videoBackground->lower();
+#ifdef Q_OS_WIN
+  m_videoBackground->enableTextureRendering();
+#endif
   if (m_videoBackground && m_gameData) {
     m_videoBackground->setCurrentRobotId(m_gameData->currentRobotId());
     connect(m_gameData, &GameData::myRobotUpdated, this, [this]() {
@@ -1936,8 +1916,8 @@ void MainWindow::updateRunePanelVisibility() {
   if (shouldBeVisible) {
     if (!m_qmlRunePanel->isVisible()) {
       m_qmlRunePanel->show();
+      m_qmlRunePanel->raise();
     }
-    m_qmlRunePanel->raise();
   } else {
     m_qmlRunePanel->hide();
   }
@@ -3187,9 +3167,6 @@ void MainWindow::onVideoSourceChanged(const QString &url, bool isPlaying) {
   if (m_qmlSettingsPanel && m_qmlSettingsPanel->rootObject()) {
     m_qmlSettingsPanel->rootObject()->setProperty("isVideoConnected", false);
   }
-  if (m_videoConnectionTimer) {
-    m_videoConnectionTimer->start();
-  }
 
   if (m_videoBackground) {
     if (isPlaying) {
@@ -3220,9 +3197,6 @@ void MainWindow::onVideoSourceTypeChanged(const QString &vtType) {
 
   if (m_qmlSettingsPanel && m_qmlSettingsPanel->rootObject()) {
     m_qmlSettingsPanel->rootObject()->setProperty("isVideoConnected", false);
-  }
-  if (m_videoConnectionTimer) {
-    m_videoConnectionTimer->start();
   }
 
   if (targetUrl.isEmpty()) {
@@ -3791,6 +3765,34 @@ void MainWindow::refreshHeroVideoStream() {
   qInfo() << "[herovideo] MainWindow: hero video stream manually refreshed";
 }
 
+// On Windows the default QQuickWidget pass overwrites the texture beneath
+// even transparent HUD pixels. Blend the operation HUD and its QML menus
+// together after the video. Leave native dialogs and the tactical page in
+// their original stacking order.
+void MainWindow::syncVideoOverlayComposition() {
+#ifdef Q_OS_WIN
+  if (!m_videoBackground || QQuickWindow::graphicsApi() == QSGRendererInterface::Software)
+    return;
+  const bool blend = !m_tacticalMode &&
+      !(m_helpOverlay && m_helpOverlay->isVisible()) &&
+      !(m_gameResultWidget && m_gameResultWidget->isVisible()) &&
+      !(m_infoPanel && m_infoPanel->isVisible()) &&
+      !(m_operationsPanel && m_operationsPanel->isVisible());
+  bool changed = false;
+  for (auto *panel : findChildren<QQuickWidget *>()) {
+    if (panel == m_qmlTacticalPage || m_videoBackground->isAncestorOf(panel) ||
+        panel->window() != this || panel->source().isEmpty())
+      continue;
+    if (panel->testAttribute(Qt::WA_AlwaysStackOnTop) != blend) {
+      panel->setAttribute(Qt::WA_AlwaysStackOnTop, blend);
+      changed = true;
+    }
+  }
+  if (changed)
+    update();
+#endif
+}
+
 void MainWindow::applyTacticalMode(bool enabled) {
   // 大地图只属于战术页视图状态；退出前先清除，保证飞镖命中和手动切换后
   // 都能恢复常规战术界面。
@@ -3816,6 +3818,7 @@ void MainWindow::applyTacticalMode(bool enabled) {
   }
 
   m_tacticalMode = enabled;
+  syncVideoOverlayComposition();
   syncKeyboardMouseInputActive();
 
   // KeyboardMouseControl 只服务操作界面；切换 Ctrl+T 时立即清除按住状态，
@@ -5992,6 +5995,18 @@ void MainWindow::updateSiloPanelVisibility() {
 
 // --- 全局事件过滤器 - 替代 event() 和 keyPressEvent() 处理全局快捷键 ---
 bool MainWindow::eventFilter(QObject *obj, QEvent *event) {
+#ifdef Q_OS_WIN
+  if (event->type() == QEvent::Show || event->type() == QEvent::Hide) {
+    if (obj == m_helpOverlay || obj == m_gameResultWidget ||
+        obj == m_infoPanel || obj == m_operationsPanel) {
+      syncVideoOverlayComposition();
+    } else if (event->type() == QEvent::Show && !m_tacticalMode) {
+      auto *panel = qobject_cast<QQuickWidget *>(obj);
+      if (panel && panel->window() == this && !panel->testAttribute(Qt::WA_AlwaysStackOnTop))
+        syncVideoOverlayComposition();
+    }
+  }
+#endif
   if (obj == this) {
     if (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::Hide) {
       m_networkManager->setKeyboardMouseInputActive(false);

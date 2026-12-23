@@ -1,4 +1,5 @@
 #include "VideoBackgroundWidget.h"
+#include <QElapsedTimer>
 #include <QAudioOutput>
 #include <QDateTime>
 #include <QDebug>
@@ -6,6 +7,13 @@
 #include <QPainter>
 #include <QRandomGenerator>
 #include <QThread>
+#include <QQuickItem>
+#include <QQuickWidget>
+#include <QSGImageNode>
+#ifdef RM_HAS_RHI_WIDGET
+#include <QRhiWidget>
+#include <rhi/qrhi.h>
+#endif
 #include <utility>
 #include <QUrl>
 #include <chrono>
@@ -15,6 +23,11 @@
 
 namespace RM {
 namespace {
+
+qint64 runtimeMonoUs() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 qint64 runtimeMonoMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -31,6 +44,200 @@ QString runtimeLogFields() {
 }
 
 } // namespace
+
+// QQuickWidget renders on the GUI thread. Consume the mailbox at scene
+// synchronization, and count a new image only after the render pass.
+class VideoSurface final : public QQuickItem {
+public:
+  VideoSurface(VideoBackgroundWidget *owner, QQuickWindow *win)
+      : QQuickItem(win->contentItem()), m_owner(owner) {
+    setFlag(ItemHasContents);
+    connect(win, &QQuickWindow::afterRendering, this, [this] {
+      if (std::exchange(m_countAfterRender, false))
+        m_owner->finishPaint(m_timer.nsecsElapsed());
+    });
+  }
+
+protected:
+  QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) override {
+    m_timer.start();
+    m_countAfterRender = false;
+    m_owner->adoptLatestFrame();
+    const auto &frame = m_owner->m_currentFrame;
+    if (!m_owner->m_isPlaying || frame.isNull()) {
+      delete oldNode;
+      return nullptr;
+    }
+    auto *node = static_cast<QSGImageNode *>(oldNode);
+    if (!node || m_owner->m_framePending || m_textureKey != frame.cacheKey()) {
+      auto *texture = window()->createTextureFromImage(frame, QQuickWindow::TextureIsOpaque);
+      if (!texture) {
+        QMetaObject::invokeMethod(m_owner, &VideoBackgroundWidget::fallbackToRaster,
+                                  Qt::QueuedConnection);
+        return node;
+      }
+      if (!node) {
+        node = window()->createImageNode();
+        node->setOwnsTexture(true);
+        node->setFiltering(QSGTexture::Linear);
+      }
+      node->setTexture(texture);
+      m_textureKey = frame.cacheKey();
+      m_countAfterRender = m_owner->m_framePending;
+    }
+    node->setRect(boundingRect());
+    return node;
+  }
+
+private:
+  VideoBackgroundWidget *m_owner;
+  QElapsedTimer m_timer;
+  qint64 m_textureKey = 0;
+  bool m_countAfterRender = false;
+};
+
+#ifdef RM_HAS_RHI_WIDGET
+// Keep one texture at source resolution. The window compositor scales it
+// directly, without a second Qt Quick scene or a per-frame texture allocation.
+class UploadSurface final : public QRhiWidget {
+public:
+  explicit UploadSurface(VideoBackgroundWidget *owner) : QRhiWidget(owner), m_owner(owner) {
+    setApi(Api::Direct3D11);
+    setAutoRenderTarget(false);
+    setFixedColorBufferSize(1, 1);
+    connect(this, &QRhiWidget::frameSubmitted, this, [this] {
+      if (std::exchange(m_countAfterSubmit, false))
+        m_owner->finishPaint(m_timer.nsecsElapsed());
+    });
+    connect(this, &QRhiWidget::renderFailed, owner, &VideoBackgroundWidget::fallbackToRaster,
+            Qt::QueuedConnection);
+  }
+
+  void requestFrame() {
+    QSize size = m_owner->m_currentFrame.size();
+    {
+      QMutexLocker lock(&m_owner->m_inboxMutex);
+      if (!m_owner->m_inbox.image.isNull())
+        size = m_owner->m_inbox.image.size();
+    }
+    if (size.isEmpty())
+      size = QSize(1, 1);
+    if (size != fixedColorBufferSize())
+      setFixedColorBufferSize(size);
+    update();
+  }
+
+protected:
+  void initialize(QRhiCommandBuffer *) override { m_uploaded = false; }
+
+  void render(QRhiCommandBuffer *cb) override {
+    m_timer.start();
+    m_countAfterSubmit = false;
+    m_owner->adoptLatestFrame();
+    QImage image = m_owner->m_currentFrame;
+    const bool black = image.isNull() || !m_owner->m_isPlaying;
+    const qint64 key = black ? 0 : image.cacheKey();
+    if (m_uploaded && !m_owner->m_framePending && m_key == key &&
+        m_rotate == m_owner->m_rotateVideo180)
+      return;
+    if (black) {
+      image = QImage(1, 1, QImage::Format_RGBA8888);
+      image.fill(Qt::black);
+    }
+    if (image.size() != colorTexture()->pixelSize()) {
+      // An expose or resolution change can race the queued GUI wakeup.
+      QMetaObject::invokeMethod(this, &UploadSurface::requestFrame, Qt::QueuedConnection);
+      return;
+    }
+    if (image.format() != QImage::Format_RGBA8888 && image.format() != QImage::Format_RGBX8888)
+      image = image.convertToFormat(QImage::Format_RGBA8888);
+    if (m_owner->m_rotateVideo180)
+      image = image.mirrored(true, true);
+    auto *batch = rhi()->nextResourceUpdateBatch();
+    batch->uploadTexture(colorTexture(), image);
+    cb->resourceUpdate(batch);
+    m_uploaded = true;
+    m_key = key;
+    m_rotate = m_owner->m_rotateVideo180;
+    m_countAfterSubmit = !black && m_owner->m_framePending;
+  }
+
+private:
+  VideoBackgroundWidget *m_owner;
+  QElapsedTimer m_timer;
+  bool m_countAfterSubmit = false;
+  qint64 m_key = 0;
+  bool m_uploaded = false, m_rotate = false;
+};
+#endif
+
+void VideoBackgroundWidget::enableTextureRendering() {
+  if (m_textureView || qEnvironmentVariable("RM_VIDEO_RENDERER") == "raster" ||
+      QQuickWindow::graphicsApi() == QSGRendererInterface::Software) {
+    qInfo() << "[VideoRender] renderer=raster";
+    return;
+  }
+#ifdef RM_HAS_RHI_WIDGET
+  if (QQuickWindow::graphicsApi() == QSGRendererInterface::Direct3D11 &&
+      qEnvironmentVariable("RM_VIDEO_RENDERER") != "quick") {
+    m_textureView = new UploadSurface(this);
+    m_textureView->setAttribute(Qt::WA_TransparentForMouseEvents);
+    m_textureView->setFocusPolicy(Qt::NoFocus);
+    m_textureView->setGeometry(rect());
+    refreshRenderer();
+    qInfo() << "[VideoRender] renderer=texture path=rhi";
+    return;
+  }
+#endif
+  auto *quick = new QQuickWidget(this);
+  m_textureView = quick;
+  m_textureView->setAttribute(Qt::WA_TransparentForMouseEvents);
+  m_textureView->setFocusPolicy(Qt::NoFocus);
+  quick->setClearColor(Qt::black);
+  m_textureView->setGeometry(rect());
+  auto *win = quick->quickWindow();
+  m_surface = new VideoSurface(this, win);
+  m_surface->setSize(size());
+  connect(quick, &QQuickWidget::sceneGraphError, this,
+          [this](auto, const QString &error) {
+            qWarning() << "[VideoRender]" << error;
+            fallbackToRaster();
+          }, Qt::QueuedConnection);
+  refreshRenderer();
+  qInfo() << "[VideoRender] renderer=texture path=quick";
+}
+
+void VideoBackgroundWidget::fallbackToRaster() {
+  if (!m_textureView)
+    return;
+  qWarning() << "[VideoRender] texture unavailable, renderer=raster";
+  m_textureView->hide();
+  m_textureView->deleteLater();
+  m_textureView = nullptr;
+  m_surface = nullptr;
+  update();
+}
+
+void VideoBackgroundWidget::requestTextureFrame() {
+  if (m_surface)
+    m_surface->update();
+#ifdef RM_HAS_RHI_WIDGET
+  else
+    static_cast<UploadSurface *>(m_textureView)->requestFrame();
+#endif
+}
+
+void VideoBackgroundWidget::refreshRenderer() {
+  if (m_textureView) {
+    // The optional interference overlays are painted by the raster path.
+    m_textureView->setVisible(m_noiseLevel <= 0 && m_signalQuality >= 20);
+    if (m_surface)
+      m_surface->setRotation(m_rotateVideo180 ? 180 : 0);
+    if (!m_textureView->isHidden())
+      requestTextureFrame();
+  }
+  update();
+}
 
 VideoBackgroundWidget::VideoBackgroundWidget(QWidget *parent)
     : QWidget(parent), m_updateTimer(nullptr), m_videoThread(new QThread(this)),
@@ -57,13 +264,6 @@ VideoBackgroundWidget::VideoBackgroundWidget(QWidget *parent)
   // 视频控件优先走不透明、无系统背景重绘路径，减少额外擦除和合成
   setAttribute(Qt::WA_OpaquePaintEvent, true);
   setAttribute(Qt::WA_NoSystemBackground, true);
-  setAttribute(Qt::WA_StaticContents, true);
-
-  // 无视频时使用黑色背景
-  QPalette pal = palette();
-  pal.setColor(QPalette::Window, Qt::black);
-  setAutoFillBackground(true);
-  setPalette(pal);
 
 #ifdef RM_HAS_WEBENGINE
   m_webView = nullptr;
@@ -74,7 +274,7 @@ VideoBackgroundWidget::VideoBackgroundWidget(QWidget *parent)
   connect(m_updateTimer, &QTimer::timeout, this, [this]() { update(); });
 
   m_videoReceiver->setParent(nullptr);
-  m_videoThread->setObjectName(QStringLiteral("rm26-video-pipeline"));
+  m_videoThread->setObjectName(QStringLiteral("rm26-video-udp"));
   m_videoReceiver->moveToThread(m_videoThread);
   connect(m_videoThread, &QThread::finished, m_videoReceiver,
           &QObject::deleteLater);
@@ -89,18 +289,24 @@ VideoBackgroundWidget::VideoBackgroundWidget(QWidget *parent)
 
 VideoBackgroundWidget::~VideoBackgroundWidget() {
   stopVideo();
+  delete m_textureView;
   if (m_videoThread) {
     m_videoThread->quit();
     if (!m_videoThread->wait(1500)) {
       qWarning() << "VideoBackgroundWidget: video thread did not stop in time";
+      m_videoThread->wait();
     }
   }
 }
 
-void VideoBackgroundWidget::setNoiseLevel(int level) { m_noiseLevel = level; }
+void VideoBackgroundWidget::setNoiseLevel(int level) {
+  m_noiseLevel = level;
+  refreshRenderer();
+}
 
 void VideoBackgroundWidget::setSignalQuality(int quality) {
   m_signalQuality = quality;
+  refreshRenderer();
 }
 
 void VideoBackgroundWidget::setInterference(bool enabled) {
@@ -126,13 +332,11 @@ void VideoBackgroundWidget::setCurrentRobotId(int robotId) {
       return;
     }
     m_rotateVideo180 = shouldRotate;
-    m_scaledFrame = QImage();
-    m_scaledFrameTargetSize = QSize();
     changed = true;
   }
 
   if (changed) {
-    update();
+    refreshRenderer();
   }
 }
 
@@ -183,13 +387,15 @@ void VideoBackgroundWidget::stopVideo() {
   {
     QMutexLocker lock(&m_inboxMutex);
     m_inbox = {};
+    m_updateRequested = false;
+    m_previousPaintMonoMs = 0;
     // 已排队的通知不携带图片，留给它自己复位 m_wakeQueued。
   }
   {
     QMutexLocker locker(&m_imageMutex);
     m_currentFrame = QImage(); // 清空当前帧
-    m_scaledFrame = QImage();
-    m_scaledFrameTargetSize = QSize();
+    m_lastPresentedFps = 0;
+    m_lastPresentedFrameMs = 0;
     m_framePending = false;
     m_pendingFrameId = 0;
     m_pendingFirstPacketMs = 0;
@@ -201,7 +407,7 @@ void VideoBackgroundWidget::stopVideo() {
     m_pendingDecodeDoneMs = 0;
     m_lastRenderStallLogMs = 0;
   }
-  update();
+  refreshRenderer();
 }
 
 
@@ -230,19 +436,26 @@ void VideoBackgroundWidget::onTimedImageReceived(
     m_inbox = {frameId, image, QDateTime::currentMSecsSinceEpoch(),
                firstPacketMs, lastPacketMs, assembleStartMs, assembleDoneMs,
                decodeStartMs, decodeDoneMs};
-    if (m_wakeQueued)
+    if (m_wakeQueued || m_updateRequested)
       return;
     m_wakeQueued = true;
+    m_requestStartUs = runtimeMonoUs();
   }
   // 一个无图片的通知唤醒 GUI。即使通知已处理，绘制前到达的新帧仍可替换旧帧。
   QMetaObject::invokeMethod(this, [this]() {
+    const bool texture = m_textureView && !m_textureView->isHidden();
     {
       QMutexLocker lock(&m_inboxMutex);
       m_wakeQueued = false;
       if (m_inbox.image.isNull())
         return;
+      m_updateRequested = true;
+      m_guiWakeUs = runtimeMonoUs();
     }
-    schedulePresent(QDateTime::currentMSecsSinceEpoch());
+    if (texture)
+      requestTextureFrame();
+    else
+      update();
   }, Qt::QueuedConnection);
 }
 
@@ -250,8 +463,14 @@ void VideoBackgroundWidget::adoptLatestFrame() {
   IncomingFrame next;
   {
     QMutexLocker lock(&m_inboxMutex);
+    // The first actual paint consumes the request, even if the widget was hidden.
     if (m_inbox.image.isNull())
       return;
+    const auto adoptUs = runtimeMonoUs();
+    m_lastWakeDelayUs = m_updateRequested && m_guiWakeUs >= m_requestStartUs
+                            ? m_guiWakeUs - m_requestStartUs : -1;
+    m_lastSyncDelayUs = m_updateRequested ? adoptUs - m_guiWakeUs : -1;
+    m_updateRequested = false;
     next = std::move(m_inbox);
     m_inbox = {};
   }
@@ -259,7 +478,6 @@ void VideoBackgroundWidget::adoptLatestFrame() {
   if (m_framePending)
     ++m_droppedFrameCount;
   m_currentFrame = std::move(next.image);
-  m_scaledFrameTargetSize = QSize();
   m_framePending = true;
   m_lastReceivedFrameMs = next.received;
   m_pendingFrameId = next.id;
@@ -282,6 +500,13 @@ void VideoBackgroundWidget::adoptLatestFrame() {
 
 void VideoBackgroundWidget::resizeEvent(QResizeEvent *event) {
   QWidget::resizeEvent(event);
+  if (m_textureView) {
+    m_textureView->setGeometry(rect());
+    if (m_surface) {
+      m_surface->setSize(size());
+      m_surface->update();
+    }
+  }
 #ifdef RM_HAS_WEBENGINE
   if (m_webView) {
     m_webView->resize(size());
@@ -289,122 +514,36 @@ void VideoBackgroundWidget::resizeEvent(QResizeEvent *event) {
 #endif
   // 重新生成噪点图
   generateNoise();
-  QMutexLocker locker(&m_imageMutex);
-  refreshScaledFrameLocked();
 }
 
 void VideoBackgroundWidget::paintEvent(QPaintEvent *event) {
   Q_UNUSED(event);
+  if (m_textureView && !m_textureView->isHidden()) {
+    QPainter(this).fillRect(rect(), Qt::black);
+    return;
+  }
   adoptLatestFrame();
   QPainter painter(this);
 
-  QImage scaledFrame;
-  QImage presentedFrame;
-  bool hadPendingFrame = false;
-  quint16 frameId = 0;
-  qint64 receivedFrameMs = 0;
-  qint64 firstPacketMs = 0;
-  qint64 lastPacketMs = 0;
-  qint64 assembleStartMs = 0;
-  qint64 assembleDoneMs = 0;
-  qint64 decodeStartMs = 0;
-  qint64 decodeDoneMs = 0;
-  {
-    QMutexLocker locker(&m_imageMutex);
-    refreshScaledFrameLocked();
-    scaledFrame = m_scaledFrame;
-    presentedFrame = m_currentFrame;
-    hadPendingFrame = m_framePending && !scaledFrame.isNull();
-    if (hadPendingFrame) {
-      frameId = m_pendingFrameId;
-      receivedFrameMs = m_lastReceivedFrameMs;
-      firstPacketMs = m_pendingFirstPacketMs;
-      lastPacketMs = m_pendingLastPacketMs;
-      assembleStartMs = m_pendingAssembleStartMs;
-      assembleDoneMs = m_pendingAssembledFrameMs;
-      decodeStartMs = m_pendingDecodeStartMs;
-      decodeDoneMs = m_pendingDecodeDoneMs;
-      m_framePending = false;
-    }
-  }
-
+  const QImage presentedFrame = m_currentFrame;
+  const bool rotate = m_rotateVideo180;
   // 1. 播放状态下绘制视频帧
-  if (m_isPlaying && !scaledFrame.isNull()) {
-    const int x = (width() - scaledFrame.width()) / 2;
-    const int y = (height() - scaledFrame.height()) / 2;
-    painter.drawImage(x, y, scaledFrame);
-    bool shouldEmitFrame = false;
-    QString renderTimingLog;
-    const qint64 paintDoneMs = QDateTime::currentMSecsSinceEpoch();
-    if (hadPendingFrame) {
-      QMutexLocker locker(&m_imageMutex);
-      ++m_paintFrameCount;
-      m_lastRenderCompleteMs = paintDoneMs;
-      m_lastPresentedFrameMs = paintDoneMs;
-      ++m_presentedFrameCount;
-      ++m_presentedFramesInLastSecond;
-      if (m_lastPresentStatsMs > 0 &&
-          (paintDoneMs - m_lastPresentStatsMs) >= 1000) {
-        m_lastPresentedFps = m_presentedFramesInLastSecond * 1000.0 /
-                             (paintDoneMs - m_lastPresentStatsMs);
-        m_lastPresentStatsMs = paintDoneMs;
-        m_presentedFramesInLastSecond = 0;
-      }
-      if (receivedFrameMs > 0) {
-        m_lastReceiveToPresentMs = paintDoneMs - receivedFrameMs;
-        m_totalReceiveToPresentMs += m_lastReceiveToPresentMs;
-        ++m_receiveToPresentSamples;
-      }
-      if (assembleDoneMs > 0) {
-        m_lastAssembledToPresentMs = paintDoneMs - assembleDoneMs;
-        m_totalAssembledToPresentMs += m_lastAssembledToPresentMs;
-        ++m_assembledToPresentSamples;
-      }
-      if (lastPacketMs > 0) {
-        m_lastPacketToPresentMs = paintDoneMs - lastPacketMs;
-        m_totalPacketToPresentMs += m_lastPacketToPresentMs;
-        ++m_packetToPresentSamples;
-      }
-      shouldEmitFrame = !presentedFrame.isNull();
-      renderTimingLog =
-          QStringLiteral(
-              "RM26_VIDEO_FRAME_TIMING %1 event_version=2 stage=render "
-              "frame_id=%2 first_packet_ms=%3 last_packet_ms=%4 "
-              "assemble_start_ms=%5 assemble_done_ms=%6 decode_start_ms=%7 "
-              "decode_done_ms=%8 render_done_ms=%9 receive_span_ms=%10 "
-              "last_packet_to_assemble_ms=%11 "
-              "assemble_to_decode_start_ms=%12 decode_to_render_ms=%13 "
-              "first_packet_to_render_ms=%14 last_packet_to_render_ms=%15 "
-              "paint_count=%16 dropped_frames=%17 assemble_to_render_ms=%18 "
-              "render_presented=1")
-              .arg(runtimeLogFields())
-              .arg(frameId)
-              .arg(firstPacketMs)
-              .arg(lastPacketMs)
-              .arg(assembleStartMs)
-              .arg(assembleDoneMs)
-              .arg(decodeStartMs)
-              .arg(decodeDoneMs)
-              .arg(paintDoneMs)
-              .arg(firstPacketMs > 0 && lastPacketMs > 0
-                       ? lastPacketMs - firstPacketMs
-                       : -1)
-              .arg(lastPacketMs > 0 ? assembleDoneMs - lastPacketMs : -1)
-              .arg(assembleDoneMs > 0 ? decodeStartMs - assembleDoneMs : -1)
-              .arg(decodeDoneMs > 0 ? paintDoneMs - decodeDoneMs : -1)
-              .arg(firstPacketMs > 0 ? paintDoneMs - firstPacketMs : -1)
-              .arg(lastPacketMs > 0 ? paintDoneMs - lastPacketMs : -1)
-              .arg(m_paintFrameCount)
-              .arg(m_droppedFrameCount.load())
-              .arg(assembleDoneMs > 0 ? paintDoneMs - assembleDoneMs : -1);
+  if (m_isPlaying && !presentedFrame.isNull()) {
+    // 直接绘制到目标矩形，避免每帧生成缩放或翻转后的整张临时图片。
+    QElapsedTimer drawTimer;
+    drawTimer.start();
+    if (rotate) {
+      painter.save();
+      painter.translate(width(), height());
+      painter.scale(-1, -1);
     }
-    if (!renderTimingLog.isEmpty()
-        && qEnvironmentVariableIsSet("RM_VERBOSE_VIDEO_LOG")) {
-      qInfo().noquote() << renderTimingLog;
-    }
-    if (shouldEmitFrame) {
-      emit frameUpdated(presentedFrame);
-    }
+    if (presentedFrame.size() == size())
+      painter.drawImage(0, 0, presentedFrame);
+    else
+      painter.drawImage(rect(), presentedFrame);
+    if (rotate)
+      painter.restore();
+    finishPaint(drawTimer.nsecsElapsed());
   } else {
     // 没有视频帧时填充黑色背景
     painter.fillRect(rect(), Qt::black);
@@ -428,34 +567,124 @@ void VideoBackgroundWidget::paintEvent(QPaintEvent *event) {
   }
 }
 
+void VideoBackgroundWidget::finishPaint(qint64 elapsedNs) {
+  // Keep the existing per-frame report usable without enabling UDP and decode traces.
+  static const bool logRenderTiming =
+      qEnvironmentVariableIntValue("RM_VIDEO_RENDER_LOG") == 1 ||
+      qEnvironmentVariableIntValue("RM_VERBOSE_VIDEO_LOG") == 1;
+  QImage presentedFrame;
+  bool hadPendingFrame = false;
+  quint16 frameId = 0;
+  qint64 receivedFrameMs = 0;
+  qint64 firstPacketMs = 0;
+  qint64 lastPacketMs = 0;
+  qint64 assembleStartMs = 0;
+  qint64 assembleDoneMs = 0;
+  qint64 decodeStartMs = 0;
+  qint64 decodeDoneMs = 0;
+  {
+    QMutexLocker locker(&m_imageMutex);
+    presentedFrame = m_currentFrame;
+    hadPendingFrame = m_framePending && !presentedFrame.isNull();
+    if (hadPendingFrame) {
+      frameId = m_pendingFrameId;
+      receivedFrameMs = m_lastReceivedFrameMs;
+      firstPacketMs = m_pendingFirstPacketMs;
+      lastPacketMs = m_pendingLastPacketMs;
+      assembleStartMs = m_pendingAssembleStartMs;
+      assembleDoneMs = m_pendingAssembledFrameMs;
+      decodeStartMs = m_pendingDecodeStartMs;
+      decodeDoneMs = m_pendingDecodeDoneMs;
+      m_framePending = false;
+    }
+  }
+
+  bool shouldEmitFrame = false;
+  QString renderTimingLog;
+  const qint64 paintDoneMs = QDateTime::currentMSecsSinceEpoch();
+  if (hadPendingFrame) {
+    QMutexLocker locker(&m_imageMutex);
+    const auto nowMono = runtimeMonoMs();
+    const auto gap = m_previousPaintMonoMs ? nowMono - m_previousPaintMonoMs : 0;
+    m_previousPaintMonoMs = nowMono;
+    m_videoReceiver->recordPaint(elapsedNs, m_droppedFrameCount.load(), gap);
+    ++m_paintFrameCount;
+    m_lastRenderCompleteMs = paintDoneMs;
+    if (!m_lastPresentedFrameMs || paintDoneMs - m_lastPresentedFrameMs > 1000) {
+      m_lastPresentStatsMs = paintDoneMs;
+      m_presentedFramesInLastSecond = 0;
+      m_lastPresentedFps = 0;
+    } else {
+      ++m_presentedFramesInLastSecond;
+    }
+    m_lastPresentedFrameMs = paintDoneMs;
+    ++m_presentedFrameCount;
+    if (m_lastPresentStatsMs > 0 &&
+        (paintDoneMs - m_lastPresentStatsMs) >= 1000) {
+      m_lastPresentedFps = m_presentedFramesInLastSecond * 1000.0 /
+                           (paintDoneMs - m_lastPresentStatsMs);
+      m_lastPresentStatsMs = paintDoneMs;
+      m_presentedFramesInLastSecond = 0;
+    }
+    if (receivedFrameMs > 0) {
+      m_lastReceiveToPresentMs = paintDoneMs - receivedFrameMs;
+      m_totalReceiveToPresentMs += m_lastReceiveToPresentMs;
+      ++m_receiveToPresentSamples;
+    }
+    if (assembleDoneMs > 0) {
+      m_lastAssembledToPresentMs = paintDoneMs - assembleDoneMs;
+      m_totalAssembledToPresentMs += m_lastAssembledToPresentMs;
+      ++m_assembledToPresentSamples;
+    }
+    if (lastPacketMs > 0) {
+      m_lastPacketToPresentMs = paintDoneMs - lastPacketMs;
+      m_totalPacketToPresentMs += m_lastPacketToPresentMs;
+      ++m_packetToPresentSamples;
+    }
+    shouldEmitFrame = !presentedFrame.isNull();
+    if (logRenderTiming)
+      renderTimingLog =
+        QStringLiteral(
+            "RM26_VIDEO_FRAME_TIMING %1 event_version=2 stage=render "
+            "frame_id=%2 first_packet_ms=%3 last_packet_ms=%4 "
+            "assemble_start_ms=%5 assemble_done_ms=%6 decode_start_ms=%7 "
+            "decode_done_ms=%8 render_done_ms=%9 receive_span_ms=%10 "
+            "last_packet_to_assemble_ms=%11 "
+            "assemble_to_decode_start_ms=%12 decode_to_render_ms=%13 "
+            "first_packet_to_render_ms=%14 last_packet_to_render_ms=%15 "
+            "paint_count=%16 dropped_frames=%17 assemble_to_render_ms=%18 "
+            "render_presented=1 wake_us=%19 sync_us=%20 draw_us=%21")
+            .arg(runtimeLogFields())
+            .arg(frameId)
+            .arg(firstPacketMs)
+            .arg(lastPacketMs)
+            .arg(assembleStartMs)
+            .arg(assembleDoneMs)
+            .arg(decodeStartMs)
+            .arg(decodeDoneMs)
+            .arg(paintDoneMs)
+            .arg(firstPacketMs > 0 && lastPacketMs > 0
+                     ? lastPacketMs - firstPacketMs
+                     : -1)
+            .arg(lastPacketMs > 0 ? assembleDoneMs - lastPacketMs : -1)
+            .arg(assembleDoneMs > 0 ? decodeStartMs - assembleDoneMs : -1)
+            .arg(decodeDoneMs > 0 ? paintDoneMs - decodeDoneMs : -1)
+            .arg(firstPacketMs > 0 ? paintDoneMs - firstPacketMs : -1)
+            .arg(lastPacketMs > 0 ? paintDoneMs - lastPacketMs : -1)
+            .arg(m_paintFrameCount)
+            .arg(m_droppedFrameCount.load())
+            .arg(assembleDoneMs > 0 ? paintDoneMs - assembleDoneMs : -1)
+            .arg(m_lastWakeDelayUs).arg(m_lastSyncDelayUs).arg(elapsedNs / 1000);
+  }
+  if (!renderTimingLog.isEmpty()) {
+    qInfo().noquote() << renderTimingLog;
+  }
+  if (shouldEmitFrame) {
+    emit frameUpdated(presentedFrame);
+  }
+}
+
 void VideoBackgroundWidget::onUpdateTimer() {
-}
-
-void VideoBackgroundWidget::refreshScaledFrameLocked() {
-  if (m_currentFrame.isNull() || size().isEmpty()) {
-    m_scaledFrame = QImage();
-    m_scaledFrameTargetSize = QSize();
-    return;
-  }
-
-  if (m_scaledFrameTargetSize == size() &&
-      !m_scaledFrame.isNull() &&
-      m_scaledFrame.size() == size()) {
-    return;
-  }
-
-  const QImage frameForDisplay =
-      m_rotateVideo180 ? m_currentFrame.mirrored(true, true) : m_currentFrame;
-  m_scaledFrame = frameForDisplay.scaled(size(), Qt::IgnoreAspectRatio,
-                                         Qt::FastTransformation);
-  m_scaledFrameTargetSize = size();
-}
-
-void VideoBackgroundWidget::schedulePresent(qint64 nowMs) {
-  Q_UNUSED(nowMs);
-  // Qt 自动合并多余 update() 为一次 paintEvent，无需手动节流。
-  // 定时器延迟是 120Hz 下延迟增大的主要来源。
-  update();
 }
 
 void VideoBackgroundWidget::generateNoise() {

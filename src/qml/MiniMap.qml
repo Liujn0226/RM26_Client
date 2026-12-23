@@ -40,6 +40,9 @@ Item {
     property var buffTimedData: gameDataContext ? gameDataContext.buffTimedData : ({})
     property var attackBuff: buffTimedData.attack ? buffTimedData.attack : emptyBuffData(1)
 
+    property bool hasHighlightedRobot: false
+    readonly property bool pulseActive: redBaseAttacked || blueBaseAttacked || hasHighlightedRobot
+
     // --- 动画与缩放常量 ---
     property int remainTime: gameDataContext && gameDataContext.remainTime !== undefined ? Number(gameDataContext.remainTime) : 0 // 剩余时间（秒）
     property int escapeTime: 420 - remainTime                     // 游戏时间（秒）
@@ -156,14 +159,19 @@ Item {
     //全局同步
     function reloadMarkersFromGameData() {
         markersModel.clear();
+        let highlighted = false;
         if (!root.gameDataContext || !root.gameDataContext.miniMapMarkers) {
+            root.hasHighlightedRobot = false;
             return;
         }
 
         let markers = root.gameDataContext.miniMapMarkers;
         for (let i = 0; i < markers.length; ++i) {
             markersModel.append(markers[i]);
+            if (markers[i].isHighLight > 0)
+                highlighted = true;
         }
+        root.hasHighlightedRobot = highlighted;
     }
 
     //当组件创建完毕，先初始化机器人数据
@@ -217,7 +225,7 @@ Item {
     Timer {
         id: breathTimer
         interval: 10
-        running: true
+        running: root.visible && root.pulseActive
         repeat: true
         onTriggered: {
             root.breathPhase += 0.1;
@@ -256,7 +264,7 @@ Item {
     Timer {
         id: rotationTimer
         interval: 100
-        running: true
+        running: root.visible && root.runeEventVisible
         repeat: true
         onTriggered: {
             root.autoRotation += 10;
