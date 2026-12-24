@@ -15,6 +15,7 @@
  */
 
 #include "HevcDecoder.h"
+#include <QDateTime>
 #include <QElapsedTimer>
 #include <QScopedValueRollback>
 #if defined(__SSE2__) || defined(_M_X64)
@@ -196,6 +197,11 @@ bool HevcDecoder::openBackend(Backend first) {
     }
     if (err >= 0) {
       step = "avcodec_open2";
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+      ctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+#else
+      qWarning() << "[VideoDecoder] no COPY_OPAQUE support; UDP timing unavailable";
+#endif
       err = avcodec_open2(ctx, m_codec, nullptr);
     }
     if (err >= 0) {
@@ -289,9 +295,14 @@ QImage HevcDecoder::decode(const QByteArray &data) {
   return latest;
 }
 
-QImage HevcDecoder::decodeAccessUnit(const QByteArray &data, bool skipPresentation) {
+QImage HevcDecoder::decodeAccessUnit(const QByteArray &data, bool skipPresentation,
+                                     const VideoStamp *input, QVector<TimedPicture> *output,
+                                     VideoStats *stats) {
   QMutexLocker locker(&m_mutex);
   QScopedValueRollback<bool> guard(m_skipPresentation, skipPresentation);
+  QScopedValueRollback<const VideoStamp *> inGuard(m_input, input);
+  QScopedValueRollback<QVector<TimedPicture> *> outGuard(m_output, output);
+  QScopedValueRollback<VideoStats *> statsGuard(m_stats, stats);
   if (!m_initialized || data.isEmpty() || data.size() > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)
     return {};
   QElapsedTimer timer;
@@ -349,6 +360,14 @@ void HevcDecoder::processUnit(const uint8_t *data, int size, QImage &latest) {
     if (!headers.isEmpty())
       std::memcpy(m_packet->data, headers.constData(), headers.size());
     std::memcpy(m_packet->data + headers.size(), data, size);
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+    if (m_input) {
+      m_packet->opaque_ref = av_buffer_alloc(sizeof(VideoStamp));
+      if (m_packet->opaque_ref)
+        std::memcpy(m_packet->opaque_ref->data, m_input, sizeof(VideoStamp));
+      // Allocation failure must not stop video. Unmatched output invalidates the window.
+    }
+#endif
     const int before = m_decodedFrameCount;
     QString step;
     const int err = submit(m_packet, latest, step);
@@ -406,6 +425,14 @@ int HevcDecoder::receive(QImage &latest, QString &step) {
       return 0;
     if (err < 0)
       return err;
+    VideoStamp stamp;
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+    if (m_output && m_frame->opaque_ref && m_frame->opaque_ref->size == sizeof(stamp))
+      std::memcpy(&stamp, m_frame->opaque_ref->data, sizeof(stamp));
+#endif
+    if (m_stats)
+      m_stats->decoded(backendName(), QSize(m_frame->width, m_frame->height),
+                       m_skipPresentation, stamp.firstUs >= 0);
     ++m_times.frames;
     m_times.backend.store(backendName());
     // FFmpeg has already updated its reference pictures. Suppress only the
@@ -449,6 +476,8 @@ int HevcDecoder::receive(QImage &latest, QString &step) {
     av_frame_unref(m_frame);
     if (image.isNull())
       return AVERROR_EXTERNAL;
+    if (m_output)
+      m_output->append(TimedPicture{image, stamp, QDateTime::currentMSecsSinceEpoch()});
     latest = image;
     recordFrame(image);
   }
@@ -681,7 +710,8 @@ bool HevcDecoder::initialize() {
 }
 
 QImage HevcDecoder::decode(const QByteArray &) { return QImage(); }
-QImage HevcDecoder::decodeAccessUnit(const QByteArray &, bool) { return {}; }
+QImage HevcDecoder::decodeAccessUnit(const QByteArray &, bool, const VideoStamp *,
+                                     QVector<TimedPicture> *, VideoStats *) { return {}; }
 
 void HevcDecoder::flush() {}
 

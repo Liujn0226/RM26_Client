@@ -30,6 +30,7 @@
 #ifndef HEVCDECODER_H
 #define HEVCDECODER_H
 
+#include "VideoTiming.h"
 #include <array>
 #include <atomic>
 #include <QByteArray>
@@ -86,7 +87,9 @@ public:
    */
   QImage decode(const QByteArray &data);
   // UDP 已给出完整帧边界，直接提交一个 Annex-B access unit。
-  QImage decodeAccessUnit(const QByteArray &data, bool skipPresentation = false);
+  QImage decodeAccessUnit(const QByteArray &data, bool skipPresentation = false,
+                          const VideoStamp *input = nullptr,
+                          QVector<TimedPicture> *output = nullptr, VideoStats *stats = nullptr);
   VideoDecodeCounters &counters() { return m_times; }
 
   /**
@@ -142,6 +145,10 @@ private:
   bool m_confirmed = false;
   VideoDecodeCounters m_times;
   bool m_skipPresentation = false;
+  // Set only for a synchronous UDP call under m_mutex.
+  const VideoStamp *m_input = nullptr;
+  QVector<TimedPicture> *m_output = nullptr;
+  VideoStats *m_stats = nullptr;
   std::array<QImage, 3> m_rgbPool;
   // Keep the source pool alive while reusing the associated transfer buffer.
   AVBufferRef *m_downloadPool = nullptr;
@@ -191,7 +198,9 @@ public:
   bool initialize();
   QImage decode(const QByteArray &data);
   // UDP 已给出完整帧边界，直接提交一个 Annex-B access unit。
-  QImage decodeAccessUnit(const QByteArray &data, bool skipPresentation = false);
+  QImage decodeAccessUnit(const QByteArray &data, bool skipPresentation = false,
+                          const VideoStamp *input = nullptr,
+                          QVector<TimedPicture> *output = nullptr, VideoStats *stats = nullptr);
   VideoDecodeCounters &counters() { return m_times; }
   void flush();
   void resetStreamState();

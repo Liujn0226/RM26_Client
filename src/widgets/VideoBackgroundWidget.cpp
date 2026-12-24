@@ -426,14 +426,16 @@ void VideoBackgroundWidget::onImageReceived(const QImage &image) {
 void VideoBackgroundWidget::onTimedImageReceived(
     quint16 frameId, const QImage &image, qint64 firstPacketMs,
     qint64 lastPacketMs, qint64 assembleStartMs, qint64 assembleDoneMs,
-    qint64 decodeStartMs, qint64 decodeDoneMs) {
+    qint64 decodeStartMs, qint64 decodeDoneMs, qint64 firstPacketUs) {
   if (image.isNull())
     return;
   {
     QMutexLocker lock(&m_inboxMutex);
-    if (!m_inbox.image.isNull())
+    if (!m_inbox.image.isNull()) {
       ++m_droppedFrameCount;
-    m_inbox = {frameId, image, QDateTime::currentMSecsSinceEpoch(),
+      m_videoReceiver->recordVideoDrop();
+    }
+    m_inbox = {frameId, image, firstPacketUs, QDateTime::currentMSecsSinceEpoch(),
                firstPacketMs, lastPacketMs, assembleStartMs, assembleDoneMs,
                decodeStartMs, decodeDoneMs};
     if (m_wakeQueued || m_updateRequested)
@@ -475,14 +477,17 @@ void VideoBackgroundWidget::adoptLatestFrame() {
     m_inbox = {};
   }
   QMutexLocker lock(&m_imageMutex);
-  if (m_framePending)
+  if (m_framePending) {
     ++m_droppedFrameCount;
+    m_videoReceiver->recordVideoDrop();
+  }
   m_currentFrame = std::move(next.image);
   m_framePending = true;
   m_lastReceivedFrameMs = next.received;
   m_pendingFrameId = next.id;
   m_pendingAssembledFrameMs = next.assembleDone;
   m_pendingPacketMs = next.last;
+  m_pendingFirstPacketUs = next.firstUs;
   m_pendingFirstPacketMs = next.first;
   m_pendingLastPacketMs = next.last;
   m_pendingAssembleStartMs = next.assembleStart;
@@ -524,13 +529,13 @@ void VideoBackgroundWidget::paintEvent(QPaintEvent *event) {
   }
   adoptLatestFrame();
   QPainter painter(this);
+  QElapsedTimer drawTimer;
 
   const QImage presentedFrame = m_currentFrame;
   const bool rotate = m_rotateVideo180;
   // 1. 播放状态下绘制视频帧
   if (m_isPlaying && !presentedFrame.isNull()) {
     // 直接绘制到目标矩形，避免每帧生成缩放或翻转后的整张临时图片。
-    QElapsedTimer drawTimer;
     drawTimer.start();
     if (rotate) {
       painter.save();
@@ -543,7 +548,6 @@ void VideoBackgroundWidget::paintEvent(QPaintEvent *event) {
       painter.drawImage(rect(), presentedFrame);
     if (rotate)
       painter.restore();
-    finishPaint(drawTimer.nsecsElapsed());
   } else {
     // 没有视频帧时填充黑色背景
     painter.fillRect(rect(), Qt::black);
@@ -565,9 +569,13 @@ void VideoBackgroundWidget::paintEvent(QPaintEvent *event) {
     painter.setFont(QFont("Arial", 24));
     painter.drawText(rect(), Qt::AlignCenter, "SIGNAL LOST");
   }
+  if (painter.end() && drawTimer.isValid())
+    finishPaint(drawTimer.nsecsElapsed());
 }
 
 void VideoBackgroundWidget::finishPaint(qint64 elapsedNs) {
+  const auto doneUs = videoMonoUs();
+  qint64 firstUs = -1;
   // Keep the existing per-frame report usable without enabling UDP and decode traces.
   static const bool logRenderTiming =
       qEnvironmentVariableIntValue("RM_VIDEO_RENDER_LOG") == 1 ||
@@ -589,6 +597,7 @@ void VideoBackgroundWidget::finishPaint(qint64 elapsedNs) {
     if (hadPendingFrame) {
       frameId = m_pendingFrameId;
       receivedFrameMs = m_lastReceivedFrameMs;
+      firstUs = m_pendingFirstPacketUs;
       firstPacketMs = m_pendingFirstPacketMs;
       lastPacketMs = m_pendingLastPacketMs;
       assembleStartMs = m_pendingAssembleStartMs;
@@ -604,7 +613,9 @@ void VideoBackgroundWidget::finishPaint(qint64 elapsedNs) {
   const qint64 paintDoneMs = QDateTime::currentMSecsSinceEpoch();
   if (hadPendingFrame) {
     QMutexLocker locker(&m_imageMutex);
-    const auto nowMono = runtimeMonoMs();
+    const auto nowMono = doneUs / 1000;
+    const qint64 latencyUs = firstUs >= 0 && doneUs >= firstUs ? doneUs - firstUs : -1;
+    m_videoReceiver->recordVideoPresentation(firstUs, doneUs);
     const auto gap = m_previousPaintMonoMs ? nowMono - m_previousPaintMonoMs : 0;
     m_previousPaintMonoMs = nowMono;
     m_videoReceiver->recordPaint(elapsedNs, m_droppedFrameCount.load(), gap);
@@ -645,7 +656,7 @@ void VideoBackgroundWidget::finishPaint(qint64 elapsedNs) {
     if (logRenderTiming)
       renderTimingLog =
         QStringLiteral(
-            "RM26_VIDEO_FRAME_TIMING %1 event_version=2 stage=render "
+            "RM26_VIDEO_FRAME_TIMING %1 event_version=3 stage=render "
             "frame_id=%2 first_packet_ms=%3 last_packet_ms=%4 "
             "assemble_start_ms=%5 assemble_done_ms=%6 decode_start_ms=%7 "
             "decode_done_ms=%8 render_done_ms=%9 receive_span_ms=%10 "
@@ -653,7 +664,8 @@ void VideoBackgroundWidget::finishPaint(qint64 elapsedNs) {
             "assemble_to_decode_start_ms=%12 decode_to_render_ms=%13 "
             "first_packet_to_render_ms=%14 last_packet_to_render_ms=%15 "
             "paint_count=%16 dropped_frames=%17 assemble_to_render_ms=%18 "
-            "render_presented=1 wake_us=%19 sync_us=%20 draw_us=%21")
+            "render_presented=1 wake_us=%19 sync_us=%20 draw_us=%21 "
+            "first_packet_mono_us=%22 render_done_mono_us=%23 first_packet_to_render_us=%24")
             .arg(runtimeLogFields())
             .arg(frameId)
             .arg(firstPacketMs)
@@ -669,12 +681,13 @@ void VideoBackgroundWidget::finishPaint(qint64 elapsedNs) {
             .arg(lastPacketMs > 0 ? assembleDoneMs - lastPacketMs : -1)
             .arg(assembleDoneMs > 0 ? decodeStartMs - assembleDoneMs : -1)
             .arg(decodeDoneMs > 0 ? paintDoneMs - decodeDoneMs : -1)
-            .arg(firstPacketMs > 0 ? paintDoneMs - firstPacketMs : -1)
+            .arg(latencyUs >= 0 ? latencyUs / 1000 : -1)
             .arg(lastPacketMs > 0 ? paintDoneMs - lastPacketMs : -1)
             .arg(m_paintFrameCount)
             .arg(m_droppedFrameCount.load())
             .arg(assembleDoneMs > 0 ? paintDoneMs - assembleDoneMs : -1)
-            .arg(m_lastWakeDelayUs).arg(m_lastSyncDelayUs).arg(elapsedNs / 1000);
+            .arg(m_lastWakeDelayUs).arg(m_lastSyncDelayUs).arg(elapsedNs / 1000)
+            .arg(firstUs).arg(doneUs).arg(latencyUs);
   }
   if (!renderTimingLog.isEmpty()) {
     qInfo().noquote() << renderTimingLog;

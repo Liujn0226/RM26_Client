@@ -32,7 +32,7 @@ try {
         }
         if ($reader) {
             while ($null -ne ($line = $reader.ReadLine())) {
-                if ($line -match '\[(VideoPerf|VideoDecoder|VideoRender|VideoLog)\]|RM26_RENDER_(REQUEST|ACTUAL)') {
+                if ($line -match '\[(VideoStats|VideoPerf|VideoDecoder|VideoRender|VideoLog)\]|RM26_RENDER_(REQUEST|ACTUAL)') {
                     Write-Output $line
                     $last = Get-Date
                 }

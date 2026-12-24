@@ -7,7 +7,8 @@ param(
     [ValidateRange(0,60)][double]$MinFps = 0,
     [string]$Sample = $env:RM_HEVC_SAMPLE,
     [switch]$VerboseVideo,
-    [switch]$RenderLog
+    [switch]$RenderLog,
+    [ValidateRange(0,2147483647)][int]$Adapter
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -44,6 +45,10 @@ $env:RM_VIDEO_BENCH_SECONDS = "$Seconds"
 $env:RM_VIDEO_BENCH_MIN_FPS = $null
 if ($MinFps -gt 0) { $env:RM_VIDEO_BENCH_MIN_FPS = $MinFps.ToString([cultureinfo]::InvariantCulture) }
 $env:RM_HEVC_BACKEND = $Decoder
+if ($PSBoundParameters.ContainsKey('Adapter')) {
+    if ($Decoder -ne 'd3d11va') { throw '-Adapter requires -Decoder d3d11va.' }
+    $env:RM_D3D11_ADAPTER = "$Adapter"
+}
 $env:RM_VIDEO_RENDERER = $Renderer
 $env:RM_VERBOSE_VIDEO_LOG = if ($VerboseVideo) { '1' } else { $null }
 $env:RM_VIDEO_RENDER_LOG = [string][int]$RenderLog.IsPresent
@@ -64,8 +69,18 @@ if (!(Test-Path -LiteralPath $log)) {
     throw "The benchmark exited with code $rc before creating its log. Check the Qt and FFmpeg runtime paths."
 }
 # Avoid loading every per-frame trace into memory during verbose long runs.
-$lines = @(Select-String -LiteralPath $log -Pattern 'VideoRender|RM26_RENDER_ACTUAL|hardware_active=| BENCH |FAIL!|Totals:|\[VideoPerf\]' | ForEach-Object { $_.Line })
-$lines | Where-Object { $_ -match 'VideoRender|RM26_RENDER_ACTUAL|hardware_active=|BENCH |FAIL!|Totals:' }
+$lines = @(Select-String -LiteralPath $log -Pattern 'VideoRender|RM26_RENDER_ACTUAL|hardware_active=| BENCH |FAIL!|Totals:|\[Video(Perf|Stats)\]' | ForEach-Object { $_.Line })
+$lines | Where-Object { $_ -match 'VideoRender|RM26_RENDER_ACTUAL|hardware_active=|BENCH |FAIL!|Totals:|\[VideoStats\]' }
+$full = @($lines -match '\[VideoStats\].* partial=0 ')
+$passed = @($full -match ' latency=PASS\b').Count
+Write-Host "Full latency windows passed (AVG and P95 <= 40 ms): $passed/$($full.Count)"
+if (!$full.Count -or $passed -ne $full.Count) {
+    Write-Warning 'No complete windows or some windows did not pass. Check [VideoStats] before accepting this run.'
+}
+if ($RenderLog -and $rc -eq 0 -and (Get-Command python.exe -ErrorAction SilentlyContinue)) {
+    & python.exe "$PSScriptRoot\report-video.py" $log
+    if ($LASTEXITCODE) { Write-Warning 'Per-frame latency report unavailable. Check the log and Python installation.' }
+}
 $fps = @($lines | ForEach-Object {
     if ($_ -match '\[VideoPerf\].* paint_fps=([0-9.]+)') {
         [double]::Parse($Matches[1], [cultureinfo]::InvariantCulture)

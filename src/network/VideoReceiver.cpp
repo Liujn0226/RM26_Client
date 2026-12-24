@@ -280,6 +280,7 @@ void VideoReceiver::stopListening() {
     // 等正在解码的最后一帧退出后再清空显示区，防止重绑后出现旧画面。
     QMetaObject::invokeMethod(m_hevcDecoder, &HevcDecoder::resetStreamState,
                               Qt::BlockingQueuedConnection);
+    logVideoStats(true);
     samplePerformance(true);
   }
   resetAssembly();
@@ -328,6 +329,7 @@ void VideoReceiver::onReadyRead() {
     datagram.resize(size);
     if (m_udpSocket->readDatagram(datagram.data(), size) != size)
       break;
+    const qint64 packetUs = videoMonoUs();
     const qint64 packetReceivedMs = QDateTime::currentMSecsSinceEpoch();
     if (m_logDatagrams)
       m_datagramLogger.logDatagram(datagram, m_udpSocket->localPort());
@@ -346,7 +348,7 @@ void VideoReceiver::onReadyRead() {
     }
 
     // 处理数据包
-    processPacket(datagram, packetReceivedMs);
+    processPacket(datagram, packetReceivedMs, packetUs);
   }
 
   QVector<AssembledVideoFrame> completedFrames;
@@ -447,7 +449,7 @@ void VideoReceiver::onReadyRead() {
  * @param packet 原始 UDP 数据包
  */
 void VideoReceiver::processPacket(const QByteArray &packet,
-                                  qint64 packetReceivedMs) {
+                                  qint64 packetReceivedMs, qint64 packetUs) {
   // 详细日志开启时，每 100 个包记录一次包头摘要。
   static thread_local quint64 packetCount = 0;
   if (verboseVideoLogEnabled() && packetCount++ % 100 == 0) {
@@ -500,6 +502,7 @@ void VideoReceiver::processPacket(const QByteArray &packet,
   if (it != m_pendingFrames.end() && now - it->timestamp >= VIDEO_TIMEOUT_MS) {
     m_pendingFrames.erase(it);
     ++m_totalTimeoutFrames;
+    m_videoStats.count(&VideoWindow::timeouts);
     return;
   }
   if (it == m_pendingFrames.end()) {
@@ -515,6 +518,8 @@ void VideoReceiver::processPacket(const QByteArray &packet,
     fresh.frameId = frameId;
     fresh.totalBytes = totalBytes;
     fresh.timestamp = now;
+    fresh.firstPacketUs = packetUs;
+    m_videoStats.beginIfIdle(packetUs);
     fresh.firstPacketMs = packetReceivedMs;
     it = m_pendingFrames.insert(frameId, fresh);
   }
@@ -615,6 +620,8 @@ AssembledVideoFrame VideoReceiver::assembleFrame(quint16 frameId) {
   assembled.valid = true;
   assembled.frameId = frameId;
   assembled.data = std::move(completeData);
+  m_videoStats.count(&VideoWindow::received);
+  assembled.firstPacketUs = frame.firstPacketUs;
   assembled.firstPacketMs = frame.firstPacketMs;
   assembled.lastPacketMs = frame.lastPacketMs;
   assembled.assembleStartMs = assembleStartMs;
@@ -653,8 +660,10 @@ void VideoReceiver::enqueueDecode(AssembledVideoFrame frame) {
       }
     }
     for (size_t i = 0; i < keep; ++i) {
-      if (m_decodeQueue.front().valid)
+      if (m_decodeQueue.front().valid) {
         ++m_decodeQueueDrops;
+        m_videoStats.count(&VideoWindow::queueDrops);
+      }
       m_decodeQueue.pop_front();
     }
     m_waitForIrap = m_decodeQueue.empty();
@@ -719,41 +728,45 @@ void VideoReceiver::decodeAssembledFrame(const AssembledVideoFrame &frame, bool 
   if (m_hevcDecoder && m_hevcDecoder->isInitialized()) {
     const qint64 decodeStartMs = QDateTime::currentMSecsSinceEpoch();
     m_lastDecodeAttemptMs.store(decodeStartMs, std::memory_order_relaxed);
-    QImage image = m_hevcDecoder->decodeAccessUnit(frame.data, skipPresentation);
-    if (skipPresentation)
-      return;
-    const qint64 decodeDoneMs = QDateTime::currentMSecsSinceEpoch();
-    if (verboseVideoLogEnabled()) {
-      qInfo().noquote()
-        << QStringLiteral(
-               "RM26_VIDEO_FRAME_TIMING %1 event_version=2 stage=decode "
-               "frame_id=%2 first_packet_ms=%3 last_packet_ms=%4 "
-               "assemble_start_ms=%5 assemble_done_ms=%6 decode_start_ms=%7 "
-               "decode_done_ms=%8 receive_span_ms=%9 assemble_ms=%10 "
-               "first_packet_to_assemble_ms=%11 last_packet_to_assemble_ms=%12 "
-               "assemble_to_decode_start_ms=%13 decode_ms=%14 decoded=%15 bytes=%16")
-               .arg(runtimeLogFields())
-               .arg(frame.frameId)
-               .arg(frame.firstPacketMs)
-               .arg(frame.lastPacketMs)
-               .arg(frame.assembleStartMs)
-               .arg(frame.assembleDoneMs)
-               .arg(decodeStartMs)
-               .arg(decodeDoneMs)
-               .arg(frame.firstPacketMs > 0 && frame.lastPacketMs > 0
-                        ? frame.lastPacketMs - frame.firstPacketMs
-                        : -1)
-               .arg(frame.assembleDoneMs - frame.assembleStartMs)
-               .arg(frame.firstPacketMs > 0 ? frame.assembleDoneMs - frame.firstPacketMs
-                                            : -1)
-               .arg(frame.lastPacketMs > 0 ? frame.assembleDoneMs - frame.lastPacketMs
-                                           : -1)
-               .arg(decodeStartMs - frame.assembleDoneMs)
-               .arg(decodeDoneMs - decodeStartMs)
-               .arg(image.isNull() ? 0 : 1)
-               .arg(frame.data.size());
-    }
-    if (!image.isNull()) {
+    const VideoStamp input{frame.firstPacketUs, frame.firstPacketMs, frame.lastPacketMs,
+                           frame.assembleStartMs, frame.assembleDoneMs, decodeStartMs,
+                           frame.data.size(), frame.frameId};
+    QVector<TimedPicture> pictures;
+    m_hevcDecoder->decodeAccessUnit(frame.data, skipPresentation, &input, &pictures, &m_videoStats);
+    for (const auto &picture : std::as_const(pictures)) {
+      const auto &image = picture.image;
+      const auto &stamp = picture.stamp;
+      const auto decodeDoneMs = picture.doneMs;
+      if (verboseVideoLogEnabled() && stamp.firstUs >= 0) {
+        qInfo().noquote()
+          << QStringLiteral(
+                 "RM26_VIDEO_FRAME_TIMING %1 event_version=2 stage=decode "
+                 "frame_id=%2 first_packet_ms=%3 last_packet_ms=%4 "
+                 "assemble_start_ms=%5 assemble_done_ms=%6 decode_start_ms=%7 "
+                 "decode_done_ms=%8 receive_span_ms=%9 assemble_ms=%10 "
+                 "first_packet_to_assemble_ms=%11 last_packet_to_assemble_ms=%12 "
+                 "assemble_to_decode_start_ms=%13 decode_ms=%14 decoded=%15 bytes=%16")
+                 .arg(runtimeLogFields())
+                 .arg(stamp.id)
+                 .arg(stamp.firstMs)
+                 .arg(stamp.lastMs)
+                 .arg(stamp.assembleStartMs)
+                 .arg(stamp.assembleDoneMs)
+                 .arg(stamp.decodeStartMs)
+                 .arg(decodeDoneMs)
+                 .arg(stamp.firstMs > 0 && stamp.lastMs > 0
+                          ? stamp.lastMs - stamp.firstMs
+                          : -1)
+                 .arg(stamp.assembleDoneMs - stamp.assembleStartMs)
+                 .arg(stamp.firstMs > 0 ? stamp.assembleDoneMs - stamp.firstMs
+                                              : -1)
+                 .arg(stamp.lastMs > 0 ? stamp.assembleDoneMs - stamp.lastMs
+                                             : -1)
+                 .arg(stamp.decodeStartMs - stamp.assembleDoneMs)
+                 .arg(decodeDoneMs - stamp.decodeStartMs)
+                 .arg(1)
+                 .arg(stamp.bytes);
+      }
       {
         QMutexLocker lock(&m_decodeMutex);
         m_waitingForKeyframeRecovery.store(m_waitForIrap, std::memory_order_relaxed);
@@ -761,14 +774,15 @@ void VideoReceiver::decodeAssembledFrame(const AssembledVideoFrame &frame, bool 
       m_transportDiscontinuityStreak.store(0, std::memory_order_relaxed);
       m_lastDecodedFrameMs.store(decodeDoneMs, std::memory_order_relaxed);
       m_lastOutputMonoMs = runtimeMonoMs();
-      emit imageReceivedTimed(frame.frameId, image, frame.firstPacketMs,
-                              frame.lastPacketMs, frame.assembleStartMs,
-                              frame.assembleDoneMs, decodeStartMs, decodeDoneMs);
+      emit imageReceivedTimed(stamp.id, image, stamp.firstMs,
+                              stamp.lastMs, stamp.assembleStartMs,
+                              stamp.assembleDoneMs, stamp.decodeStartMs, decodeDoneMs, stamp.firstUs);
       emit imageReceived(image);
       if (verboseVideoLogEnabled()) {
-        qDebug() << "VideoReceiver: 帧" << frame.frameId << "HEVC 解码成功";
+        qDebug() << "VideoReceiver: 帧" << stamp.id << "HEVC 解码成功";
       }
-    } else {
+    }
+    if (pictures.isEmpty() && !skipPresentation) {
       if (verboseVideoLogEnabled() && m_waitingForKeyframeRecovery.load(std::memory_order_relaxed)) {
         qWarning() << "VideoReceiver: 帧" << frame.frameId
                    << "上游图传已出现丢帧/断流，当前等待关键帧恢复...";
@@ -954,7 +968,14 @@ void VideoReceiver::setVideoOnline(bool online) {
   emit videoOnlineChanged(online);
 }
 
+void VideoReceiver::logVideoStats(bool closing) {
+  const auto line = m_videoStats.poll(closing);
+  if (!line.isEmpty())
+    qInfo().noquote() << line;
+}
+
 void VideoReceiver::cleanupOldFrames() {
+  logVideoStats();
   if (m_videoOnline && runtimeMonoMs() - m_lastOnlineFrameMs >= 1500)
     setVideoOnline(false);
   samplePerformance();
@@ -970,6 +991,7 @@ void VideoReceiver::cleanupOldFrames() {
                                 .arg(it.key());
       logFrameSummary(it.value(), false, true, currentTime);
       m_totalTimeoutFrames.fetch_add(1, std::memory_order_relaxed);
+      m_videoStats.count(&VideoWindow::timeouts);
       discontinuityReason =
           QStringLiteral("帧 %1 在重组阶段超时，判定上游图传不连续")
               .arg(it.key());

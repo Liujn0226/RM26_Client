@@ -125,13 +125,14 @@ private slots:
   void onTimedImageReceived(quint16 frameId, const QImage &image,
                             qint64 firstPacketMs, qint64 lastPacketMs,
                             qint64 assembleStartMs, qint64 assembleDoneMs,
-                            qint64 decodeStartMs, qint64 decodeDoneMs);
+                            qint64 decodeStartMs, qint64 decodeDoneMs, qint64 firstPacketUs = -1);
 
 private:
   // 生产者只碰这把短锁和一个待显示帧，缩放、绘制均在 GUI 线程执行。
   struct IncomingFrame {
     quint16 id = 0;
     QImage image;
+    qint64 firstUs = -1;
     qint64 received = 0, first = 0, last = 0;
     qint64 assembleStart = 0, assembleDone = 0, decodeStart = 0, decodeDone = 0;
   };
@@ -177,6 +178,7 @@ private:
   quint64 m_lastLoggedDrops = 0;
   qint64 m_pendingAssembledFrameMs;
   qint64 m_pendingPacketMs;
+  qint64 m_pendingFirstPacketUs = -1;
   qint64 m_pendingFirstPacketMs;
   qint64 m_pendingLastPacketMs;
   qint64 m_pendingAssembleStartMs;

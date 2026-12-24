@@ -12,6 +12,81 @@ class TestHevcDecoder : public QObject {
 private slots:
   void cleanup() { qunsetenv("RM_HEVC_BACKEND"); }
 
+  void latencyThresholds() {
+    auto run = [](int normal, int slowUs) {
+      VideoStats stats;
+      stats.beginIfIdle(100);
+      for (int i = 0; i < 100; ++i)
+        stats.presented(500, 500 + (i < normal ? 20000 : slowUs));
+      return stats.poll(false, 5000100);
+    };
+    const auto ok = run(95, 80000);
+    QVERIFY(ok.contains("avg_latency_ms=23.000 p95_latency_ms=20.000 max_latency_ms=80.000"));
+    QVERIFY(ok.endsWith("latency=PASS"));
+    QVERIFY(run(94, 80000).endsWith("latency=FAIL"));
+    QVERIFY(run(95, 500000).endsWith("latency=FAIL"));
+    QVERIFY(run(0, 40000).endsWith("latency=PASS"));
+    QVERIFY(run(0, 40001).endsWith("latency=FAIL"));
+  }
+
+  void latencyWindows() {
+    VideoStats stats;
+    stats.beginIfIdle(0);
+    stats.count(&VideoWindow::received);
+    stats.count(&VideoWindow::queueDrops);
+    stats.count(&VideoWindow::uiDrops);
+    stats.decoded("D3D11VA", {1920, 1080}, true, true);
+    stats.presented(500, 400);
+    QVERIFY(stats.poll(false, 4999999).isEmpty());
+    auto line = stats.poll(false, 5000000);
+    QVERIFY(line.contains("dropped_frames=3 queue_drops=1 skipped=1 ui_drops=1"));
+    QVERIFY(line.endsWith("latency=INCOMPLETE"));
+    QVERIFY(stats.poll(false, 10000000).endsWith("latency=NO_DATA"));
+    stats.decoded("Software", {640, 480}, false, false);
+    stats.presented(-1, 12000000);
+    QVERIFY(stats.poll(false, 15000000).endsWith("latency=INCOMPLETE"));
+    stats.presented(14999000, 15002000);
+    line = stats.poll(true, 15004000);
+    QVERIFY(line.contains("avg_latency_ms=3.000"));
+    QVERIFY(line.contains("dropped_frames=0"));
+    QVERIFY(line.endsWith("latency=PARTIAL"));
+    QVERIFY(stats.poll(false, 25000000).isEmpty());
+  }
+
+  void reorderedTiming() {
+#if defined(AV_CODEC_FLAG_COPY_OPAQUE)
+    if (!qEnvironmentVariableIsSet("RM_HEVC_REORDER_SAMPLE"))
+      QSKIP("Set RM_HEVC_REORDER_SAMPLE to the 12-AU fixed IBBP fixture");
+    QFile file(qEnvironmentVariable("RM_HEVC_REORDER_SAMPLE"));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const auto data = file.readAll();
+    const auto aud = QByteArray::fromHex("000000014601");
+    qputenv("RM_HEVC_BACKEND", "software");
+    HevcDecoder d;
+    QVERIFY(d.initialize());
+    QVector<TimedPicture> pictures;
+    int i = 0;
+    for (qsizetype pos = data.indexOf(aud); pos >= 0; ++i) {
+      auto next = data.indexOf(aud, pos + aud.size());
+      VideoStamp stamp;
+      stamp.firstUs = 100000 + i * 1000;
+      stamp.id = quint16(65535 + i);
+      d.decodeAccessUnit(data.mid(pos, next < 0 ? -1 : next - pos), false, &stamp, &pictures);
+      pos = next;
+    }
+    QCOMPARE(i, 12);
+    // Decode order is I P B B P B B ... . Check output order before end-of-stream drain.
+    const int order[] = {0, 2, 3, 1, 5, 6, 4, 8, 9, 7};
+    QVERIFY(pictures.size() >= 10);
+    for (int n = 0; n < 10; ++n) {
+      QCOMPARE(pictures[n].stamp.id, quint16(65535 + order[n]));
+      QCOMPARE(pictures[n].stamp.firstUs, 100000 + order[n] * 1000);
+    }
+#else
+    QSKIP("FFmpeg lacks AV_CODEC_FLAG_COPY_OPAQUE");
+#endif
+  }
+
   void formatSelection() {
     HevcDecoder d;
     AVCodecContext ctx{};

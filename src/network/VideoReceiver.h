@@ -49,6 +49,7 @@
 #include <QString>
 #include <QUdpSocket> // Qt UDP 套接字类
 #include "VideoDatagramLogger.h"
+#include "VideoTiming.h"
 #include "H264StreamRecoveryPolicy.h"
 #include <QVector>
 #include <atomic>
@@ -104,6 +105,7 @@ struct VideoFrame {
   quint32 receivedBytes = 0;        ///< 当前已接收的字节数
   QMap<quint16, QByteArray> chunks; ///< 分片映射，Key = Slice ID，Value = 数据
   qint64 timestamp = 0;             ///< 首片单调时间，仅用于超时判断（毫秒）
+  qint64 firstPacketUs = -1; // steady clock, unlike the wall timestamps below
   qint64 firstPacketMs = 0;         ///< 该帧首个分片到达本机的时间戳（毫秒）
   qint64 lastPacketMs = 0;          ///< 该帧最后一个分片到达本机的时间戳（毫秒）
   quint32 duplicateSliceCount = 0;  ///< 重复分片数量
@@ -118,6 +120,7 @@ struct AssembledVideoFrame {
   quint16 frameId = 0;
   quint16 missingBefore = 0;
   QByteArray data;
+  qint64 firstPacketUs = -1; // steady clock, unlike the wall timestamps below
   qint64 firstPacketMs = 0;
   qint64 lastPacketMs = 0;
   qint64 assembleStartMs = 0;
@@ -192,6 +195,11 @@ public:
   quint64 decodeQueueDrops() const { return m_decodeQueueDrops.load(); }
   HevcDecoder *decoder() const { return m_hevcDecoder; }
 
+  void recordVideoDrop() { m_videoStats.count(&VideoWindow::uiDrops); }
+  void recordVideoPresentation(qint64 firstUs, qint64 doneUs) {
+    m_videoStats.presented(firstUs, doneUs);
+  }
+
   void recordPaint(qint64 ns, quint64 drops, qint64 gapMs) {
     // The GUI is the sole writer. Sampling can only reset the peak to zero.
     auto peak = m_peakPaintGapMs.load();
@@ -233,7 +241,7 @@ signals:
   void imageReceivedTimed(quint16 frameId, const QImage &image,
                           qint64 firstPacketMs, qint64 lastPacketMs,
                           qint64 assembleStartMs, qint64 assembleDoneMs,
-                          qint64 decodeStartMs, qint64 decodeDoneMs);
+                          qint64 decodeStartMs, qint64 decodeDoneMs, qint64 firstPacketUs = -1);
 
   /**
    * @brief 统计信息更新信号
@@ -313,6 +321,8 @@ private:
   std::atomic<int> m_paints{0}, m_dequeued{0};
   std::atomic<qint64> m_paintNs{0}, m_waitMs{0};
   std::atomic<quint64> m_uiDrops{0};
+  VideoStats m_videoStats;
+  void logVideoStats(bool closing = false);
   void samplePerformance(bool clear = false);
   bool m_logDatagrams = false;
   void enqueueDecode(AssembledVideoFrame frame);
@@ -354,7 +364,7 @@ private:
    * @param packet 接收到的原始 UDP 数据报
    * @param packetReceivedMs 数据报进入本进程的本地时间戳（毫秒）
    */
-  void processPacket(const QByteArray &packet, qint64 packetReceivedMs);
+  void processPacket(const QByteArray &packet, qint64 packetReceivedMs, qint64 packetUs);
 
   /**
    * @brief 组装帧
