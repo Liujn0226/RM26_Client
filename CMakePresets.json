@@ -31,7 +31,8 @@
       "description": "不启用开发观测接口的发布构建",
       "inherits": "base",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
+        "CMAKE_BUILD_TYPE": "Release",
+        "RM_WITH_FFMPEG": "ON"
       }
     },
     {

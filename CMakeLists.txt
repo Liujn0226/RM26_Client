@@ -108,6 +108,9 @@ find_package(PkgConfig QUIET)
 
 # FFmpeg 用于 H.264/HEVC 解码
 option(RM_WITH_FFMPEG "Enable FFmpeg-based HEVC decoding" ON)
+if(NOT RM_WITH_FFMPEG AND CMAKE_BUILD_TYPE MATCHES "^[Rr][Ee][Ll][Ee][Aa][Ss][Ee]$")
+    message(FATAL_ERROR "Release requires RM_WITH_FFMPEG=ON for HEVC video.")
+endif()
 set(RM_HAS_FFMPEG OFF)
 if(RM_WITH_FFMPEG)
     if(PkgConfig_FOUND)
@@ -119,10 +122,10 @@ if(RM_WITH_FFMPEG)
             message(STATUS "FFmpeg library dirs: ${FFMPEG_LIBRARY_DIRS}")
             message(STATUS "FFmpeg libraries: ${FFMPEG_LIBRARIES}")
         else()
-            message(WARNING "FFmpeg not found via pkg-config, trying manual library detection...")
+            message(STATUS "FFmpeg not found via pkg-config, trying manual library detection...")
         endif()
     else()
-        message(WARNING "PkgConfig not found, trying manual library detection...")
+        message(STATUS "PkgConfig not found, trying manual library detection...")
     endif()
 
     # Windows、MinGW 或缺少 pkg-config 时，按 vcpkg 常见布局直接查找头文件和库。
@@ -143,11 +146,12 @@ if(RM_WITH_FFMPEG)
             NAMES swscale libswscale
         )
 
-        if(FFMPEG_INCLUDE_DIR
-           AND FFMPEG_AVCODEC_LIB
-           AND FFMPEG_AVFORMAT_LIB
-           AND FFMPEG_AVUTIL_LIB
-           AND FFMPEG_SWSCALE_LIB)
+        # find_library 会复用旧缓存，依赖被删除后也必须在配置阶段失败。
+        if(EXISTS "${FFMPEG_INCLUDE_DIR}/libavcodec/avcodec.h"
+           AND EXISTS "${FFMPEG_AVCODEC_LIB}"
+           AND EXISTS "${FFMPEG_AVFORMAT_LIB}"
+           AND EXISTS "${FFMPEG_AVUTIL_LIB}"
+           AND EXISTS "${FFMPEG_SWSCALE_LIB}")
             set(RM_HAS_FFMPEG ON)
             set(FFMPEG_INCLUDE_DIRS ${FFMPEG_INCLUDE_DIR})
             set(FFMPEG_LIBRARIES
@@ -163,7 +167,7 @@ if(RM_WITH_FFMPEG)
             message(STATUS "FFmpeg library dirs: ${FFMPEG_LIBRARY_DIRS}")
             message(STATUS "FFmpeg libraries: ${FFMPEG_LIBRARIES}")
         else()
-            message(WARNING "FFmpeg not found, HEVC decoding disabled")
+            message(FATAL_ERROR "RM_WITH_FFMPEG=ON requires FFmpeg headers and avcodec, avformat, avutil, swscale. Check CMAKE_PREFIX_PATH or the vcpkg toolchain.")
         endif()
     endif()
 endif()
@@ -512,6 +516,11 @@ endif()
 
 # 链接静态库
 target_link_libraries(RoboMasterClient2025 PRIVATE RoboMasterClientLib)
+# Visual Studio 可在 Debug 配置目录中直接选择 --config Release。
+if(CMAKE_CONFIGURATION_TYPES AND NOT RM_HAS_FFMPEG)
+    target_compile_definitions(RoboMasterClient2025 PRIVATE
+        "$<$<CONFIG:Release>:RM_RELEASE_WITHOUT_FFMPEG>")
+endif()
 
 # 设置目标属性
 set_target_properties(RoboMasterClient2025 PROPERTIES
