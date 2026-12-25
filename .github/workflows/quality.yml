@@ -103,6 +103,7 @@ jobs:
             libavformat-dev \
             libavutil-dev \
             libpaho-mqtt-dev \
+            mosquitto \
             libprotobuf-dev \
             libswscale-dev \
             ninja-build \

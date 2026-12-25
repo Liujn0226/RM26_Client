@@ -5,7 +5,7 @@ message(STATUS "Processing tests directory...")
 find_package(Qt6 COMPONENTS Test Qml Quick REQUIRED)
 
 function(rm26_add_qt_test test_name target_name)
-    add_test(NAME ${test_name} COMMAND ${target_name})
+    add_test(NAME ${test_name} COMMAND ${target_name} -o -,txt)
     if(WIN32)
         set(_rm26_test_env_mod
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:RoboMasterClient2025>"
@@ -20,10 +20,20 @@ function(rm26_add_qt_test test_name target_name)
     endif()
 endfunction()
 
+# Windows 上 Git Bash 和 Mosquitto 默认都不加入 PATH。
+if(WIN32 AND DEFINED ENV{ProgramW6432})
+    file(TO_CMAKE_PATH "$ENV{ProgramW6432}" _program_files)
+else()
+    file(TO_CMAKE_PATH "$ENV{ProgramFiles}" _program_files)
+endif()
+find_program(RM_BASH_EXECUTABLE NAMES bash HINTS "${_program_files}/Git/bin")
+if(NOT RM_BASH_EXECUTABLE)
+    set(RM_BASH_EXECUTABLE bash)
+endif()
 # 模拟器依赖提示测试
 add_test(
     NAME TestLinuxSimDependencyHint
-    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_linux_sim_dependency_hint.sh
+    COMMAND "${RM_BASH_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_linux_sim_dependency_hint.sh
 )
 
 # 比赛状态测试
@@ -117,7 +127,22 @@ rm26_add_qt_test(TestTimedEventRules test_timed_event_rules)
 # MQTT 管理器测试
 add_executable(test_mqtt_manager unit/test_mqtt_manager.cpp)
 target_link_libraries(test_mqtt_manager PRIVATE Qt6::Core Qt6::Test RoboMasterClientLib)
-rm26_add_qt_test(TestMqttManager test_mqtt_manager)
+if(PAHO_MQTT_FOUND)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    find_program(RM_MOSQUITTO_EXECUTABLE NAMES mosquitto HINTS "${_program_files}/mosquitto")
+    if(RM_MOSQUITTO_EXECUTABLE AND NOT DEFINED ENV{RM_TEST_MOSQUITTO_EXE})
+        set_property(TEST TestMainWindowTacticalHotkeyIntegration APPEND PROPERTY ENVIRONMENT
+            "RM_TEST_MOSQUITTO_EXE=${RM_MOSQUITTO_EXECUTABLE}")
+    endif()
+    add_test(NAME TestMqttManager COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../sim/check_command_rate.py"
+        --test "$<TARGET_FILE:test_mqtt_manager>")
+    set_tests_properties(TestMqttManager PROPERTIES TIMEOUT 120 LABELS "mqtt;integration"
+        ENVIRONMENT "PYTHONUTF8=1")
+else()
+    rm26_add_qt_test(TestMqttManager test_mqtt_manager)
+    set_tests_properties(TestMqttManager PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP +:")
+endif()
 
 # 主窗口状态策略测试
 add_executable(test_mainwindow_state_policy unit/test_mainwindow_state_policy.cpp)

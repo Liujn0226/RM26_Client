@@ -2,6 +2,7 @@
 #ifdef RM_HAS_MQTT
 #include "network/NetworkManager.h"
 #include <QTcpServer>
+#include <QProcess>
 #include <QTcpSocket>
 #include "robomaster.pb.h"
 
@@ -210,6 +211,110 @@ private slots:
     QCOMPARE(sent.count(), 0);
   }
 
+  void testReconnectAndRestoreSubscriptions() {
+    const auto exe = qEnvironmentVariable("RM_TEST_MOSQUITTO_EXE");
+    if (exe.isEmpty()) QSKIP("Run via CTest with an isolated Mosquitto");
+    QTcpServer reservation;
+    QVERIFY(reservation.listen(QHostAddress::LocalHost, 0));
+    const auto port = reservation.serverPort();
+    reservation.close();
+    QProcess broker;
+    broker.setProgram(exe);
+    broker.setArguments({"-p", QString::number(port)});
+    broker.start();
+    QVERIFY(broker.waitForStarted(3000));
+    GameData game;
+    Network network(&game);
+    network.startMqtt(QStringLiteral("tcp://127.0.0.1:%1").arg(port), "restart-client");
+    QTRY_VERIFY(network.isMqttConnected());
+    auto *mqtt = network.findChild<MqttManager *>();
+    QVERIFY(mqtt);
+    for (int round = 1; round <= 3; ++round) {
+      broker.kill();
+      QVERIFY(broker.waitForFinished(3000));
+      QTRY_VERIFY(!network.isMqttConnected());
+      QTRY_COMPARE(game.mqttStageFreshness(), TelemetryTiming::AwaitingData);
+      QElapsedTimer elapsed;
+      elapsed.start();
+      broker.start();
+      QVERIFY(broker.waitForStarted(3000));
+      QTRY_VERIFY_WITH_TIMEOUT(network.isMqttConnected(), 1500);
+      const auto ready = elapsed.elapsed();
+      QVERIFY(broker.state() == QProcess::Running);
+      robomaster::GameStatus status;
+      status.set_current_stage(round);
+      QVERIFY(mqtt->publish("GameStatus", QByteArray::fromStdString(status.SerializeAsString())));
+      QTRY_COMPARE(int(game.getCurrentStage()), round);
+      qInfo() << "RECONNECT_RESULT round" << round << "ready_ms" << ready
+              << "game_status_ms" << elapsed.elapsed();
+      QVERIFY2(ready <= 1000, "MQTT subscriptions not restored within one second");
+    }
+    network.stopMqtt();
+    broker.kill();
+    QVERIFY(broker.waitForFinished(3000));
+  }
+
+  void testMapAndPerformanceOnLocalBroker() {
+    const auto port = qEnvironmentVariableIntValue("RM_TEST_MQTT_PORT");
+    if (!port) QSKIP("Run via CTest with an isolated Mosquitto");
+    const auto uri = QStringLiteral("tcp://127.0.0.1:%1").arg(port);
+    GameData game;
+    game.setMyRobotId(103);
+    Network network(&game);
+    MqttManager peer;
+    QSignalSpy messages(&peer, &MqttManager::messageReceived);
+    QSignalSpy marks(&game, &GameData::mapClickReceived);
+    network.startMqtt(uri, "map-client");
+    peer.connectToBrokerAsync(uri, "map-observer", {"MapClickCmd", "MapClickInfoNotify",
+                                                   "RobotPerformanceSelectionCommand"});
+    QTRY_VERIFY(network.isMqttConnected() && peer.isConnected());
+    robomaster::GameStatus status;
+    status.set_current_stage(4);
+    game.updateGameStatus(status);
+    QVERIFY(!network.sendMapClickInfo(99, 14, 7));
+    QVERIFY(!network.sendMapClickInfo(101, 29, 7));
+    QVERIFY(network.sendMapClickCommand({101,107}, 14, 7.5, 3, 0, 0, 0));
+    QTRY_COMPARE(messages.size(), 1);
+    QCOMPARE(messages.first().first().toString(), QStringLiteral("MapClickCmd"));
+    const auto bytes = messages.first().last().toByteArray();
+    robomaster::MapClickCmd cmd;
+    QVERIFY(cmd.ParseFromArray(bytes.constData(), bytes.size()));
+    QCOMPARE(cmd.mode(), 1u);
+    QCOMPARE(cmd.type(), 3u);
+    QCOMPARE(QByteArray::fromStdString(cmd.robot_id()), QByteArray::fromHex("656b0000000000"));
+    QVERIFY(peer.publish("MapClickInfo", bytes));
+    QTRY_COMPARE(marks.size(), 1);
+    QCOMPARE(marks.first()[0].toDouble(), 0.5);
+    QCOMPARE(marks.first()[1].toDouble(), 0.5);
+    QCOMPARE(marks.first()[2].toInt(), 3);
+    cmd.set_robot_id("bad");
+    QVERIFY(peer.publish("MapClickInfo", QByteArray::fromStdString(cmd.SerializeAsString())));
+    robomaster::RobotPerformanceSelectionSync sync;
+    sync.set_shooter(2);
+    sync.set_chassis(1);
+    sync.set_sentry_control(1);
+    QVERIFY(peer.publish("RobotPerformanceSelectionSync", QByteArray::fromStdString(sync.SerializeAsString())));
+    QTRY_COMPARE(game.getCurrentRobot()->sentryControlSelection, 1);
+    QCOMPARE(game.getCurrentRobot()->shooterPerformanceSelection, 2);
+    QCOMPARE(game.getCurrentRobot()->chassisPerformanceSelection, 1);
+    sync.clear_chassis();
+    sync.set_shooter(0);
+    sync.set_sentry_control(9);
+    QVERIFY(peer.publish("RobotPerformanceSelectionSync", QByteArray::fromStdString(sync.SerializeAsString())));
+    QTRY_COMPARE(game.getCurrentRobot()->shooterPerformanceSelection, 0);
+    QCOMPARE(game.getCurrentRobot()->chassisPerformanceSelection, 1);
+    QCOMPARE(game.getCurrentRobot()->sentryControlSelection, 1);
+    game.setMyRobotId(4);
+    QCOMPARE(game.getCurrentRobot()->sentryControlSelection, -1);
+    sync.set_shooter(4);
+    QVERIFY(peer.publish("RobotPerformanceSelectionSync", QByteArray::fromStdString(sync.SerializeAsString())));
+    QTRY_COMPARE(game.getCurrentRobot()->shooterPerformanceSelection, 4);
+    QCOMPARE(marks.size(), 1);
+    QCOMPARE(messages.size(), 1);
+    peer.disconnect();
+    network.stopMqtt();
+  }
+
   void testKeyboardReadOnlyAcrossSessionsOnLocalBroker() {
     const int port = qEnvironmentVariableIntValue("RM_TEST_MQTT_PORT");
     if (!port) QSKIP("Set RM_TEST_MQTT_PORT to an isolated local test broker");
@@ -289,13 +394,16 @@ private slots:
       envelope.mutable_common_command()->set_cmd_type(3);
       network.sendData(envelope, QHostAddress::LocalHost, 0);
       envelope.mutable_map_click()->set_mode(1);
+      envelope.mutable_map_click()->set_type(3);
+      envelope.mutable_map_click()->set_is_send_all(1);
+      envelope.mutable_map_click()->set_robot_id(std::string(7, 0));
       network.sendData(envelope, QHostAddress::LocalHost, 0);
       network.sendMapMarking(1, 2, 1);
       network.sendRobotCommand(1, 3);
-      const QStringList expected = {"CommonCommand", "DartCommand", "MapClickInfoNotify",
+      const QStringList expected = {"CommonCommand", "DartCommand", "MapClickCmd",
           "AssemblyCommand", "RobotPerformanceSelectionCommand", "RuneActivateCommand",
           "CustomControl", "KeyboardMouseControl", "CustomControl", "CommonCommand",
-          "MapClickInfoNotify", "MapMarking", "RobotCommand"};
+          "MapClickCmd", "MapMarking", "RobotCommand"};
       QCOMPARE(denied.size(), expected.size());
       for (int i = 0; i < expected.size(); ++i) {
         QCOMPARE(denied.at(i).first().toString(), expected.at(i));
@@ -362,7 +470,7 @@ private slots:
     const auto uri = QStringLiteral("tcp://127.0.0.1:%1").arg(port);
     const QStringList commands = {"CommonCommand", "DartCommand", "AssemblyCommand",
                                   "RobotPerformanceSelectionCommand", "RuneActivateCommand"};
-    const auto topics = commands + QStringList{"MapClickInfoNotify", "CustomControl",
+    const auto topics = commands + QStringList{"MapClickCmd", "CustomControl",
                                                "KeyboardMouseControl"};
     GameData game;
     Network network(&game);
@@ -396,6 +504,9 @@ private slots:
     game.setMyRobotId(3);
     robomaster::RoboMasterMessage envelope;
     envelope.mutable_map_click()->set_mode(1);
+    envelope.mutable_map_click()->set_type(3);
+    envelope.mutable_map_click()->set_is_send_all(1);
+    envelope.mutable_map_click()->set_robot_id(std::string(7, 0));
     network.sendData(envelope, QHostAddress::LocalHost, 0);
     QVERIFY(limited.last().last().toInt() > 500);
 
@@ -417,9 +528,9 @@ private slots:
     }
     QTest::qWait(130);
     refresh();
-    if (network.controlWaitMs("MapClickInfoNotify") > 0)
+    if (network.controlWaitMs("MapClickCmd") > 0)
       QVERIFY(!network.sendMapClickInfo(6, 1, 2));
-    QTest::qWait(network.controlWaitMs("MapClickInfoNotify") + 30);
+    QTest::qWait(network.controlWaitMs("MapClickCmd") + 30);
     refresh();
     QVERIFY(network.sendMapClickInfo(6, 1, 2));
     QVERIFY(!network.sendMapClickInfo(6, 1, 2));
@@ -439,7 +550,7 @@ private slots:
       if (topic == "KeyboardMouseControl" || topic == "CustomControl")
         continue;
       const auto ms = entry.at(3).toLongLong();
-      if (topic == "MapClickInfoNotify")
+      if (topic == "MapClickCmd")
         maps.append(ms);
       else {
         QVERIFY(times.size() >= 2);
@@ -503,7 +614,7 @@ private slots:
     MqttManager peer;
     QSignalSpy received(&peer, &MqttManager::messageReceived);
     QSignalSpy sent(&network, &Network::dataSent);
-    const QStringList topics = {"CommonCommand", "DartCommand", "MapClickInfoNotify",
+    const QStringList topics = {"CommonCommand", "DartCommand", "MapClickCmd",
         "AssemblyCommand", "RobotPerformanceSelectionCommand", "RuneActivateCommand",
         "CustomControl", "KeyboardMouseControl"};
     peer.connectToBrokerAsync(uri, "gate-observer", topics);
