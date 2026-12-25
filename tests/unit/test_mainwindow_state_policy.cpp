@@ -1,11 +1,30 @@
 #include "ui/MainWindowStatePolicy.h"
 
+#include "ui/RenderStartup.h"
 #include <QtTest>
 
 class TestMainWindowStatePolicy : public QObject {
   Q_OBJECT
 
 private slots:
+  void testRenderFallbackOrder() {
+    const QStringList order{"d3d11", "opengl", "software"};
+    for (int i = 0; i <= order.size(); ++i) {
+      QStringList attempts;
+      auto probe = [&](const QString &name) {
+        attempts << name;
+        return name == order.value(i);
+      };
+      QCOMPARE(RM::RenderStartup::selectBackend("auto", probe), order.value(i));
+      QCOMPARE(attempts, order.mid(0, i + 1));
+    }
+    int calls = 0;
+    auto reject = [&](const QString &) { ++calls; return false; };
+    for (const auto &name : order)
+      QCOMPARE(RM::RenderStartup::selectBackend(name, reject), name);
+    QCOMPARE(calls, 0);
+  }
+
   void testAutomaticReconnectPreservesActiveClientId() {
     QCOMPARE(RM::MainWindowStatePolicy::resolvedActiveMqttClientId(
                  QStringLiteral("6"), QString()),

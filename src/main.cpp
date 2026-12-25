@@ -8,7 +8,19 @@
  * @copyright Copyright (c) 2025 Fudan University EGA Team (复旦大学星云 EGA 机器人战队).
  */
 
+#ifdef RM_RELEASE_WITHOUT_FFMPEG
+#error Release requires RM_WITH_FFMPEG=ON for HEVC video
+#endif
+
 #include "ui/MainWindow.h"
+#include "ui/RenderStartup.h"
+#include <QProcess>
+#include <QQmlComponent>
+#include <QQuickWidget>
+#include <QQuickItem>
+#include <QElapsedTimer>
+#include <QThread>
+#include <cstring>
 #include "config/ConfigManager.h"
 #include "core/LogFileNaming.h"
 #include <QApplication>
@@ -207,7 +219,77 @@ void shutdownRuntimeLogHandler() {
   }
 }
 
-void configureQuickGraphicsApi(const ConfigManager &config) {
+QSGRendererInterface::GraphicsApi graphicsApiFor(const QString &backend) {
+  if (backend == "d3d11")
+    return QSGRendererInterface::Direct3D11;
+  if (backend == "opengl")
+    return QSGRendererInterface::OpenGL;
+  return QSGRendererInterface::Software;
+}
+
+// 独立进程验证实际 Qt Quick 首帧。驱动崩溃、卡死或黑屏均不会阻止下一候选。
+int probeQuickFrame(const QString &backend) {
+  if (backend != "d3d11" && backend != "opengl" && backend != "software")
+    return 2;
+  const auto api = graphicsApiFor(backend);
+  QQuickWindow::setGraphicsApi(api);
+  bool failed = false;
+  QQuickWidget view;
+  view.setAttribute(Qt::WA_DontShowOnScreen);
+  view.resize(48, 48);
+  QObject::connect(&view, &QQuickWidget::sceneGraphError, &view,
+                   [&](auto, const QString &error) {
+                     failed = true;
+                     qWarning() << error;
+                   });
+  QQmlComponent component(view.engine());
+  component.setData(R"(import QtQuick
+Rectangle { width: 48; height: 48; color: "#35b76e" })", QUrl());
+  if (!component.isReady()) {
+    qWarning() << component.errors();
+    return 3;
+  }
+  auto *item = component.create();
+  if (!item)
+    return 4;
+  view.setContent(QUrl(), &component, item);
+  view.show();
+  QElapsedTimer timer;
+  timer.start();
+  while (!failed && timer.elapsed() < 1500) {
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    const auto image = view.grabFramebuffer();
+    if (!image.isNull() && view.quickWindow()->rendererInterface()->graphicsApi() == api) {
+      const auto pixel = image.pixelColor(image.width() / 2, image.height() / 2);
+      if (qAbs(pixel.red() - 53) <= 5 && qAbs(pixel.green() - 183) <= 5 &&
+          qAbs(pixel.blue() - 110) <= 5)
+        return 0;
+    }
+    QThread::msleep(10);
+  }
+  return 5;
+}
+
+#ifdef Q_OS_WIN
+bool probeInChild(const QString &backend) {
+  QProcess child;
+  child.setProcessChannelMode(QProcess::MergedChannels);
+  child.start(QCoreApplication::applicationFilePath(), {"--rm-probe-render", backend});
+  const bool finished = child.waitForStarted(2000) && child.waitForFinished(5000);
+  if (!finished && child.state() != QProcess::NotRunning) {
+    child.kill();
+    child.waitForFinished(1000);
+  }
+  const bool ok = finished && child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0;
+  qInfo().noquote() << QStringLiteral("RM26_RENDER_PROBE backend=%1 ok=%2 exit=%3")
+                           .arg(backend, ok ? "true" : "false").arg(child.exitCode());
+  if (!ok)
+    qWarning() << "Render probe failed" << backend << child.errorString() << child.readAll().left(1024);
+  return ok;
+}
+#endif
+
+bool configureQuickGraphicsApi(const ConfigManager &config) {
   const QString envBackend =
       qEnvironmentVariable("RM_QT_QUICK_BACKEND").trimmed().toLower();
   bool fromConfig = false;
@@ -233,21 +315,21 @@ void configureQuickGraphicsApi(const ConfigManager &config) {
 #endif
   if (selected == QStringLiteral("auto")) {
 #ifdef Q_OS_WIN
-    selected = QStringLiteral("d3d11");
+    selected = RM::RenderStartup::selectBackend(selected, probeInChild);
+    if (selected.isEmpty()) {
+      qCritical() << "RM26_RENDER_ERROR no backend produced a valid Qt Quick frame";
+      return false;
+    }
 #else
     selected = QStringLiteral("software");
 #endif
   }
 
-  auto api = QSGRendererInterface::Software;
-  if (selected == QStringLiteral("d3d11")) {
-    api = QSGRendererInterface::Direct3D11;
-  } else if (selected == QStringLiteral("opengl")) {
-    api = QSGRendererInterface::OpenGL;
-  }
+  const auto api = graphicsApiFor(selected);
   qInfo().noquote() << QStringLiteral("RM26_RENDER_REQUEST requested=%1 source=%2 selected=%3")
                            .arg(requested, source, selected);
   QQuickWindow::setGraphicsApi(api);
+  return true;
 }
 
 } // namespace
@@ -262,7 +344,9 @@ void configureQuickGraphicsApi(const ConfigManager &config) {
  * @return int 应用程序退出码
  */
 int main(int argc, char *argv[]) {
-  installRuntimeLogHandler();
+  const bool probe = argc == 3 && std::strcmp(argv[1], "--rm-probe-render") == 0;
+  if (!probe)
+    installRuntimeLogHandler();
 
   // [关键] 设置默认 SurfaceFormat 以支持 alpha 通道
   // 必须在 QApplication 创建之前调用，否则 OpenGL 上下文已初始化，设置无效！
@@ -279,6 +363,8 @@ int main(int argc, char *argv[]) {
 
   // 创建Qt应用程序对象，管理GUI程序的控制流和主要设置
   QApplication app(argc, argv);
+  if (probe)
+    return probeQuickFrame(app.arguments().value(2));
 
   // 设置应用程序元数据，用于QSettings等组件的默认路径
   app.setApplicationName("复旦大学 EGA战队客户端");
@@ -293,7 +379,10 @@ int main(int argc, char *argv[]) {
   // 设置全局样式为 "Fusion"
   app.setStyle(QStyleFactory::create("Fusion"));
 
-  configureQuickGraphicsApi(ConfigManager::instance());
+  if (!configureQuickGraphicsApi(ConfigManager::instance())) {
+    shutdownRuntimeLogHandler();
+    return EXIT_FAILURE;
+  }
 
   // 创建主窗口对象
   // RM::MainWindow 是2025赛季及以后版本的主界面类
