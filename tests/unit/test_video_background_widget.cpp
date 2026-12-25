@@ -1,4 +1,5 @@
 #include "widgets/VideoBackgroundWidget.h"
+#include "core/GameData.h"
 #include "network/HevcDecoder.h"
 #include "ui/MainWindow.h"
 #include <memory>
@@ -343,6 +344,41 @@ private slots:
     }
     QTRY_VERIFY(rx->isListening());
     QSignalSpy performance(rx, &RM::VideoReceiver::performanceUpdated);
+    // Optional live HUD load, isolated from any running client and broker.
+    const auto python = qEnvironmentVariable("RM_VIDEO_BENCH_PYTHON");
+    QProcess publisher;
+    QTimer stepTimer;
+    auto stopPublisher = qScopeGuard([&] {
+      if (publisher.state() == QProcess::NotRunning)
+        return;
+      publisher.write("quit\n");
+      if (!publisher.waitForFinished(2000)) {
+        publisher.kill();
+        publisher.waitForFinished();
+      }
+    });
+    auto *game = window->findChild<GameData *>();
+    const auto demoFresh = [&] {
+      return game && game->gameStatusFreshness() == TelemetryTiming::Fresh &&
+             game->robotPositionFreshness() == TelemetryTiming::Fresh &&
+             game->robotHealthFreshness() == TelemetryTiming::Fresh &&
+             game->radarFreshness() == TelemetryTiming::Fresh;
+    };
+    if (!python.isEmpty()) {
+      QVERIFY(services);
+      publisher.setProcessChannelMode(QProcess::ForwardedErrorChannel);
+      publisher.setStandardOutputFile(QProcess::nullDevice());
+      publisher.start(python, {qEnvironmentVariable("RM_VIDEO_BENCH_SCRIPT", "sim/manual_freshness.py"), "--port",
+                               qEnvironmentVariable("RM_MQTT_PORT"), "--robot", "3"});
+      QVERIFY(publisher.waitForStarted(3000));
+      QTRY_VERIFY_WITH_TIMEOUT(demoFresh(), 5000);
+      // Exercise changes to HUD values and marker positions, not just freshness.
+      connect(&stepTimer, &QTimer::timeout, &publisher, [&publisher] {
+        if (publisher.state() == QProcess::Running)
+          publisher.write("step\n");
+      });
+      stepTimer.start(200);
+    }
     if (services)
       QVERIFY(rx->listeningPort() != RM::VIDEO_UDP_PORT);
     const auto port = rx->listeningPort();
@@ -370,6 +406,7 @@ private slots:
     QTimer::singleShot(seconds * 1000, Qt::PreciseTimer, &loop, &QEventLoop::quit);
     loop.exec();
     const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+    stepTimer.stop();
     const auto painted = widget.presentedFrameCount();
     const auto uiDrops = widget.droppedFrameCount();
     const auto queueDrops = rx->decodeQueueDrops();
@@ -382,7 +419,12 @@ private slots:
                       << " ui_drops=" << uiDrops
                       << " paint_fps=" << painted / elapsed
                       << " packet_to_paint_ms=" << widget.avgPacketToPresentMs()
+                      << " demo_data=" << !python.isEmpty()
                       << " services=" << services << " hud=" << hud << " size=" << widget.size();
+    if (!python.isEmpty()) {
+      QVERIFY(publisher.state() == QProcess::Running);
+      QVERIFY(demoFresh());
+    }
     QCOMPARE(errors, 0);
     if (seconds >= 3) {
       QVERIFY(!performance.isEmpty());
