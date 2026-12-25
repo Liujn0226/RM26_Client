@@ -324,6 +324,7 @@ set(HEADERS
     src/widgets/HeatRingWidget.h
     src/widgets/RobotStatusWidget.h
     src/widgets/VideoBackgroundWidget.h
+    src/widgets/RenderProbe.h
     src/widgets/HeroVideoWidget.h
     src/widgets/BattleMessageWidget.h
     src/widgets/GameResultWidget.h
@@ -407,13 +408,13 @@ endif()
 
 # 创建静态库
 add_library(RoboMasterClientLib STATIC ${SOURCES} ${HEADERS})
-# QRhi headers are optional and version-specific. Limit their use to this TU.
+# QRhi headers are optional and version-specific. Limit their use to the two rendering translation units.
 if(WIN32 AND Qt6_VERSION VERSION_GREATER_EQUAL 6.7)
     find_package(Qt6GuiPrivate QUIET)
     if(TARGET Qt6::GuiPrivate)
-        set_property(SOURCE src/widgets/VideoBackgroundWidget.cpp APPEND PROPERTY
+        set_property(SOURCE src/widgets/VideoBackgroundWidget.cpp src/ui/MainWindow.cpp APPEND PROPERTY
             INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:Qt6::GuiPrivate,INTERFACE_INCLUDE_DIRECTORIES>")
-        set_property(SOURCE src/widgets/VideoBackgroundWidget.cpp APPEND PROPERTY
+        set_property(SOURCE src/widgets/VideoBackgroundWidget.cpp src/ui/MainWindow.cpp APPEND PROPERTY
             COMPILE_DEFINITIONS RM_HAS_RHI_WIDGET)
     endif()
 endif()

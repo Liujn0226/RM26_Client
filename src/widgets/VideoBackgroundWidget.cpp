@@ -1,4 +1,5 @@
 #include "VideoBackgroundWidget.h"
+#include "RenderProbe.h"
 #include <QElapsedTimer>
 #include <QAudioOutput>
 #include <QDateTime>
@@ -12,7 +13,6 @@
 #include <QSGImageNode>
 #ifdef RM_HAS_RHI_WIDGET
 #include <QRhiWidget>
-#include <rhi/qrhi.h>
 #endif
 #include <utility>
 #include <QUrl>
@@ -52,10 +52,14 @@ public:
   VideoSurface(VideoBackgroundWidget *owner, QQuickWindow *win)
       : QQuickItem(win->contentItem()), m_owner(owner) {
     setFlag(ItemHasContents);
-    connect(win, &QQuickWindow::afterRendering, this, [this] {
-      if (std::exchange(m_countAfterRender, false))
+    connect(win, &QQuickWindow::sceneGraphInvalidated, this,
+            [this] { m_probe.reset(); }, Qt::DirectConnection);
+    connect(win, &QQuickWindow::afterRendering, this, [this, win] {
+      if (std::exchange(m_countAfterRender, false)) {
         m_owner->finishPaint(m_timer.nsecsElapsed());
-    });
+        m_probe.quick(win, "video");
+      }
+    }, Qt::DirectConnection);
   }
 
 protected:
@@ -91,6 +95,7 @@ protected:
 
 private:
   VideoBackgroundWidget *m_owner;
+  RenderProbe m_probe;
   QElapsedTimer m_timer;
   qint64 m_textureKey = 0;
   bool m_countAfterRender = false;
@@ -106,8 +111,10 @@ public:
     setAutoRenderTarget(false);
     setFixedColorBufferSize(1, 1);
     connect(this, &QRhiWidget::frameSubmitted, this, [this] {
-      if (std::exchange(m_countAfterSubmit, false))
+      if (std::exchange(m_countAfterSubmit, false)) {
         m_owner->finishPaint(m_timer.nsecsElapsed());
+        m_probe.record(rhi(), "video", "rhi");
+      }
     });
     connect(this, &QRhiWidget::renderFailed, owner, &VideoBackgroundWidget::fallbackToRaster,
             Qt::QueuedConnection);
@@ -128,7 +135,10 @@ public:
   }
 
 protected:
-  void initialize(QRhiCommandBuffer *) override { m_uploaded = false; }
+  void initialize(QRhiCommandBuffer *) override {
+    m_uploaded = false;
+    m_probe.reset();
+  }
 
   void render(QRhiCommandBuffer *cb) override {
     m_timer.start();
@@ -164,6 +174,7 @@ protected:
 
 private:
   VideoBackgroundWidget *m_owner;
+  RenderProbe m_probe;
   QElapsedTimer m_timer;
   bool m_countAfterSubmit = false;
   qint64 m_key = 0;

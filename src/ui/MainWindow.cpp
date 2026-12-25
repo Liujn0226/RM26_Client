@@ -76,6 +76,7 @@
 #include "ExchangeCommandPolicy.h"
 #include "PopupOverlayPolicy.h"
 #include "MainWindow.h"
+#include "widgets/RenderProbe.h"
 #include <QFontDatabase>
 #include <QQmlContext>
 #include <QQuickItem>
@@ -2096,6 +2097,7 @@ void MainWindow::createCenterArea() {
   m_serverLabel->setVisible(false); // 隐藏
   // 中央瞄准 HUD (统一 QML 组件) - 包含准星、热量环、射击信息
   m_qmlCentralAimingHUD = new QQuickWidget(aimingContainer);
+  RM::RenderProbe::observeHud(m_qmlCentralAimingHUD->quickWindow());
   m_qmlCentralAimingHUD->setResizeMode(QQuickWidget::SizeRootObjectToView);
   m_qmlCentralAimingHUD->setAttribute(Qt::WA_TranslucentBackground);
   m_qmlCentralAimingHUD->setClearColor(Qt::transparent);
