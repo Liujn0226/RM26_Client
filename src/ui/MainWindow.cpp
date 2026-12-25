@@ -38,6 +38,7 @@
 #include <QRegularExpression>
 #include <QScreen>
 #include <QTcpSocket>
+#include <QThread>
 #include <QTimer>
 #include <QUuid>
 #include <QWheelEvent>
@@ -565,6 +566,17 @@ void ensureAmmoPanel(QQuickWidget *&panel, QWidget *parent, GameData *gameData,
 // --- 构造函数 - 使用 C++11 类内初始化，简化初始化列表 ---
 MainWindow::MainWindow(QWidget *parent, bool startBackgroundServices)
     : QMainWindow(parent) {
+#if defined(Q_OS_WIN) && QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+  // QQuickWidget and QRhiWidget submit frames on this thread. Give it the
+  // same latency-sensitive scheduling hint as the HEVC worker on hybrid CPUs.
+  auto *gui = QThread::currentThread();
+  if (startBackgroundServices && gui->serviceLevel() == QThread::QualityOfService::Auto) {
+    gui->setServiceLevel(QThread::QualityOfService::High);
+    connect(this, &QObject::destroyed, gui, [gui] {
+      gui->setServiceLevel(QThread::QualityOfService::Auto);
+    });
+  }
+#endif
   // 1. 核心模块初始化 (必须最先执行，创建 GameData)
   initializeCore();
   setupKeyboardMouseControlTimer();
@@ -3851,6 +3863,8 @@ void MainWindow::applyTacticalMode(bool enabled) {
     m_tacticalAnalyzer->start(100);
   }
 
+  // Hiding a QQuickWidget does not suspend its QML property bindings.
+  m_tacticalAnalyzer->setSnapshotNotificationsEnabled(m_tacticalMode);
   if (m_tacticalMode) {
     setTacticalLayoutMode(QStringLiteral("map_primary"));
     setVisibleIfNeeded(m_topArea, false);

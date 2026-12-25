@@ -172,7 +172,7 @@ void TacticalAnalyzer::start(int intervalMs) {
 
     if (m_useMockData) {
         loadMockData();
-        emit snapshotUpdated();
+        notifySnapshot();
     } else {
         analyze();
     }
@@ -185,6 +185,19 @@ void TacticalAnalyzer::stop() {
 
 bool TacticalAnalyzer::isRunning() const {
     return m_timer.isActive();
+}
+
+void TacticalAnalyzer::setSnapshotNotificationsEnabled(bool enabled) {
+    if (m_snapshotNotificationsEnabled == enabled)
+        return;
+    m_snapshotNotificationsEnabled = enabled;
+    // Resuming publishes only the latest snapshot, without waiting for the next tick.
+    notifySnapshot();
+}
+
+void TacticalAnalyzer::notifySnapshot() {
+    if (m_snapshotNotificationsEnabled)
+        emit snapshotUpdated();
 }
 
 void TacticalAnalyzer::setUseMockData(bool use) {
@@ -216,7 +229,7 @@ void TacticalAnalyzer::setLayoutMode(const QString &mode) {
         m_snapshot.layoutMode = normalized;
     }
     emit layoutModeChanged();
-    emit snapshotUpdated();
+    notifySnapshot();
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -229,6 +242,8 @@ void TacticalAnalyzer::analyze() {
     } else {
         analyzeReal();
     }
+    // QML reads the snapshot synchronously. Both paths have released the mutex.
+    notifySnapshot();
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -517,14 +532,11 @@ void TacticalAnalyzer::analyzeMock() {
         QMutexLocker lock(&m_mutex);
         m_snapshot.snapshotTimestamp = QDateTime::currentMSecsSinceEpoch();
     }
-    // 信号必须在解锁后发出，避免 QML 同步回调死锁。
-    emit snapshotUpdated();
 }
 
 void TacticalAnalyzer::analyzeReal() {
     // 从 GameData 读取真实数据，并交给 ThreatRanker 计算威胁排序。
     if (!m_gameData) {
-        emit snapshotUpdated();
         return;
     }
 
@@ -546,8 +558,6 @@ void TacticalAnalyzer::analyzeReal() {
         updatePredictions();
         m_snapshot.snapshotTimestamp = QDateTime::currentMSecsSinceEpoch();
     }
-    // 信号在解锁后发出，避免同步回调再次取锁。
-    emit snapshotUpdated();
 }
 
 // ═══════════════════════════════════════════════════════════

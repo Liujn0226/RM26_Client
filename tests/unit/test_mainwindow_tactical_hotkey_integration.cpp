@@ -1,4 +1,5 @@
 #include "core/GameData.h"
+#include "core/TacticalAnalyzer.h"
 #include "network/NetworkManager.h"
 #include "ui/MainWindow.h"
 #include "widgets/GameResultWidget.h"
@@ -7,6 +8,7 @@
 
 #include <QApplication>
 #include <QPainter>
+#include <QPointer>
 #include <QScreen>
 #include <QElapsedTimer>
 #include <QImage>
@@ -88,6 +90,34 @@ private slots:
   }
 
 #ifdef RM_HAS_MQTT
+  void testHiddenTacticalPageResumesWithLatestScore() {
+    RM::MainWindow window(nullptr, false);
+    auto *analyzer = window.findChild<RM::TacticalAnalyzer *>();
+    auto *network = window.findChild<RM::NetworkManager *>();
+    auto *page = window.findChild<QQuickWidget *>(QStringLiteral("tacticalPageWidget"));
+    QVERIFY(analyzer && network && page && page->rootObject());
+    analyzer->setUseMockData(false);
+    QTest::keyClick(&window, Qt::Key_T, Qt::ControlModifier);
+    QVERIFY(page->isHidden());
+    QVERIFY(analyzer->isRunning());
+    QSignalSpy updates(analyzer, &RM::TacticalAnalyzer::snapshotUpdated);
+    for (int score : {3, 7}) {
+      robomaster::GameStatus status;
+      status.set_current_stage(4);
+      status.set_red_score(score);
+      QVERIFY(deliver(network, QStringLiteral("GameStatus"), status));
+      analyzer->analyze();
+      QCOMPARE(analyzer->headerData().value("redScore").toInt(), score);
+      QCOMPARE(updates.count(), 0);
+    }
+    QTest::keyClick(&window, Qt::Key_T, Qt::ControlModifier);
+    QVERIFY(!page->isHidden());
+    QCOMPARE(updates.count(), 1);
+    QCOMPARE(page->rootObject()->property("header").toMap().value("redScore").toInt(), 7);
+    analyzer->analyze();
+    QCOMPARE(updates.count(), 2);
+  }
+
   void testOperationVideoComposition() {
     if (!qEnvironmentVariableIsSet("RM_TEST_VIDEO_COMPOSITION") ||
         QGuiApplication::platformName() != "windows")
@@ -235,14 +265,15 @@ private slots:
     }
     QVERIFY(deliver(network, QStringLiteral("GlobalUnitStatus"), health));
 
-    // 每次更新后 Repeater 都会重建标记，不能复用上一帧的指针。
-    const auto checkRobot = [&](int id, const char *team, int state) {
-      auto *marker = findQuickItem(mini->rootObject(), [id](QQuickItem *item) {
+    const auto markerFor = [&](int id) {
+      return findQuickItem(mini->rootObject(), [id](QQuickItem *item) {
         return item->objectName() == QStringLiteral("radarRobotMarker") &&
                item->property("robotId").toInt() == id;
       });
-      QVERIFY(marker);
-      QCOMPARE(marker->property("isHighLight").toInt(), state);
+    };
+    const auto checkRobot = [&](int id, const char *team, int state) {
+      QTRY_VERIFY(markerFor(id) && markerFor(id)->property("isHighLight").toInt() == state);
+      auto *marker = markerFor(id);
       auto *ring = marker->findChild<QQuickItem *>(QStringLiteral("radarHighlightRing"));
       auto *label = marker->findChild<QQuickItem *>(QStringLiteral("radarOfflineLabel"));
       QVERIFY(ring && label);
@@ -282,9 +313,21 @@ private slots:
       QVERIFY(mini->rootObject()->property("pulseActive").toBool());
     }
 
+    // 同一轮收到多包时只显示最新位置，不能销毁并重新创建标记。
+    QPointer<QQuickItem> firstMarker = markerFor(1);
+    QVERIFY(firstMarker);
+    const auto originalX = firstMarker->property("posX").toDouble();
+    radar.mutable_robot_info(0)->set_target_pos_x(600);
+    QVERIFY(deliver(network, QStringLiteral("RadarInfoToClient"), radar));
+    radar.mutable_robot_info(0)->set_target_pos_x(900);
     radar.mutable_robot_info(4)->set_is_high_light(0);
     QVERIFY(deliver(network, QStringLiteral("RadarInfoToClient"), radar));
-    QVERIFY(!mini->rootObject()->property("pulseActive").toBool());
+    QVERIFY(firstMarker);
+    QCOMPARE(firstMarker->property("posX").toDouble(), originalX);
+    QTRY_VERIFY(!mini->rootObject()->property("pulseActive").toBool());
+    QVERIFY(firstMarker);
+    QCOMPARE(markerFor(1), firstMarker.data());
+    QCOMPARE(firstMarker->property("posX").toDouble(), 9.0 / 28.0);
     for (const char *alarm : {"redBaseAttacked", "blueBaseAttacked"}) {
       QVERIFY(mini->rootObject()->setProperty(alarm, true));
       QVERIFY(mini->rootObject()->property("pulseActive").toBool());

@@ -63,6 +63,8 @@ public:
     void start(int intervalMs = 100);
     void stop();
     bool isRunning() const;
+    // Only the tactical page consumes these notifications. Analysis and alerts stay live.
+    void setSnapshotNotificationsEnabled(bool enabled);
 
     // ── 数据源切换 ──
     bool useMockData() const { return m_useMockData; }
@@ -101,6 +103,7 @@ public slots:
     void analyze();
 
 private:
+    void notifySnapshot();
     void loadMockData();
     void analyzeMock();
     void analyzeReal();
@@ -144,6 +147,7 @@ private:
 
     bool m_useMockData = true;        // true 使用模拟数据，false 使用 GameData 实时数据。
     TacticalSnapshot m_snapshot;
+    bool m_snapshotNotificationsEnabled = true;
     QTimer m_timer;
     mutable QMutex m_mutex;
 

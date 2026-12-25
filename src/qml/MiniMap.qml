@@ -156,21 +156,21 @@ Item {
         // 数据结构: { normX, normY, markType, expiresAt }
     }
 
-    //全局同步
+    // 同一轮事件中的多条机器人通知只取一次最新快照，复用已有标记。
     function reloadMarkersFromGameData() {
-        markersModel.clear();
+        const markers = root.gameDataContext?.miniMapMarkers ?? [];
         let highlighted = false;
-        if (!root.gameDataContext || !root.gameDataContext.miniMapMarkers) {
-            root.hasHighlightedRobot = false;
-            return;
-        }
-
-        let markers = root.gameDataContext.miniMapMarkers;
         for (let i = 0; i < markers.length; ++i) {
-            markersModel.append(markers[i]);
-            if (markers[i].isHighLight > 0)
+            const marker = markers[i];
+            if (i < markersModel.count)
+                markersModel.set(i, marker);
+            else
+                markersModel.append(marker);
+            if (marker.isHighLight > 0)
                 highlighted = true;
         }
+        if (markersModel.count > markers.length)
+            markersModel.remove(markers.length, markersModel.count - markers.length);
         root.hasHighlightedRobot = highlighted;
     }
 
@@ -186,10 +186,10 @@ Item {
     Connections {
         target: root.gameDataContext
         function onRobotPositionUpdated(robotId, posX, posY, angle, isHighLight) {
-            root.reloadMarkersFromGameData();
+            Qt.callLater(root.reloadMarkersFromGameData);
         }
         function onRobotDataUpdated(robotId) {
-            root.reloadMarkersFromGameData();
+            Qt.callLater(root.reloadMarkersFromGameData);
         }
         function onRedBaseAttackedChanged() {
             root.redBaseAttacked = true;
@@ -221,14 +221,14 @@ Item {
     }
 
     // --- 定时器 ---
-    // 呼吸动画定时器 (10ms)
+    // 普通高亮只刷新装饰动画，基地警报仍按原间隔刷新。数据更新不经过此定时器。
     Timer {
         id: breathTimer
-        interval: 10
+        interval: root.redBaseAttacked || root.blueBaseAttacked ? 10 : 40
         running: root.visible && root.pulseActive
         repeat: true
         onTriggered: {
-            root.breathPhase += 0.1;
+            root.breathPhase += 0.01 * interval;
             if (root.breathPhase >= 2 * Math.PI) {
                 root.breathPhase -= 2 * Math.PI;
             }
@@ -494,9 +494,9 @@ Item {
             anchors.centerIn: redBaseIcon
             //四层图片不同的大小
             property real animationScale: 1.0 + (redBaseAnimation.modelData - 1) * 0.1 + (redBaseAnimation.modelData === 1 ? 0 : 0.1)
-            //breathFactor控制呼吸效果
-            width: sourceSize.width * root.scaleFactor * root.breathFactor * redBaseAnimation.animationScale * root.width / 270.0
-            height: sourceSize.height * root.scaleFactor * root.breathFactor * redBaseAnimation.animationScale * root.height / 160.0
+            scale: visible ? root.breathFactor : 1.0
+            width: sourceSize.width * root.scaleFactor * redBaseAnimation.animationScale * root.width / 270.0
+            height: sourceSize.height * root.scaleFactor * redBaseAnimation.animationScale * root.height / 160.0
         }
     }
 
@@ -510,8 +510,9 @@ Item {
             source: "qrc:/images/minimap/blue_map_base_animation_" + blueBaseAnimation.modelData + ".png"
             anchors.centerIn: blueBaseIcon
             property real animationScale: 1.0 + (blueBaseAnimation.modelData - 1) * 0.1 + (blueBaseAnimation.modelData === 1 ? 0 : 0.1)
-            width: sourceSize.width * root.scaleFactor * root.breathFactor * blueBaseAnimation.animationScale * root.width / 270.0
-            height: sourceSize.height * root.scaleFactor * root.breathFactor * blueBaseAnimation.animationScale * root.height / 160.0
+            scale: visible ? root.breathFactor : 1.0
+            width: sourceSize.width * root.scaleFactor * blueBaseAnimation.animationScale * root.width / 270.0
+            height: sourceSize.height * root.scaleFactor * blueBaseAnimation.animationScale * root.height / 160.0
         }
     }
 
@@ -571,8 +572,9 @@ Item {
                 visible: robotMarker.isHighLight > 0
                 source: "qrc:/images/minimap/map_robot_lockline.png"
                 anchors.centerIn: parent
-                width: sourceSize.width * root.scaleFactor * root.breathFactor * 0.75 * root.width / 270.0
-                height: sourceSize.height * root.scaleFactor * root.breathFactor * 0.75 * root.height / 160.0
+                scale: visible ? root.breathFactor : 1.0
+                width: sourceSize.width * root.scaleFactor * 0.75 * root.width / 270.0
+                height: sourceSize.height * root.scaleFactor * 0.75 * root.height / 160.0
             }
 
             // 机器人底座图标
