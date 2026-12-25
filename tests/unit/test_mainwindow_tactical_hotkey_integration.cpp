@@ -178,6 +178,78 @@ private slots:
     sendFrame(1);
     QTRY_VERIFY(barsVisible(1));
   }
+  void testPerformanceAndMapDownlinksNeverSendCommands() {
+    RM::MainWindow window(nullptr, false);
+    auto *game = window.findChild<GameData *>();
+    auto *network = window.findChild<RM::NetworkManager *>();
+    auto *panel = findPanel(window, QStringLiteral("SettingsPanel.qml"));
+    auto *mini = findPanel(window, QStringLiteral("MiniMap.qml"));
+    auto *page = window.findChild<QQuickWidget *>("tacticalPageWidget");
+    QVERIFY(game && network && panel && mini && page);
+    auto *settings = panel->rootObject();
+    QVERIFY(settings && mini->rootObject() && page->rootObject());
+    auto *large = page->rootObject()->findChild<QQuickItem *>("tacticalLargeMap");
+    QVERIFY(large);
+    auto *marker = large->findChild<QQuickItem *>("tacticalCommandMarker");
+    QVERIFY(marker);
+    QSignalSpy commands(settings, SIGNAL(performanceSelectionChanged(int,int,int)));
+    QVERIFY(commands.isValid());
+    game->setMyRobotId(103);
+    robomaster::RobotPerformanceSelectionSync sync;
+    sync.set_chassis(2);
+    sync.set_shooter(1);
+    sync.set_sentry_control(1);
+    QVERIFY(deliver(network, "RobotPerformanceSelectionSync", sync));
+    QCOMPARE(settings->property("chassisSelectionText").toString(), QStringLiteral("功率优先"));
+    QCOMPARE(settings->property("shooterSelectionText").toString(), QStringLiteral("冷却优先"));
+    QCOMPARE(settings->property("sentrySelectionText").toString(), QStringLiteral("半自动"));
+    robomaster::RobotStaticStatus snapshot;
+    snapshot.set_robot_id(103);
+    snapshot.set_performance_system_chassis(1);
+    QVERIFY(deliver(network, "RobotStaticStatus", snapshot));
+    QCOMPARE(game->getCurrentRobot()->chassisPerformanceSelection, 2);
+    sync.Clear();
+    sync.set_shooter(0);
+    QVERIFY(deliver(network, "RobotPerformanceSelectionSync", sync));
+    QCOMPARE(settings->property("shooterSelectionText").toString(), QStringLiteral("初始设置"));
+    QCOMPARE(settings->property("chassisSelectionText").toString(), QStringLiteral("功率优先"));
+    game->setMyRobotId(3);
+    QCOMPARE(settings->property("chassisSelectionText").toString(), QStringLiteral("初始设置"));
+    QCOMPARE(settings->property("sentrySelectionText").toString(), QStringLiteral("自动"));
+    QCOMPARE(commands.count(), 0);
+
+    robomaster::MapClickInfo info;
+    info.set_is_send_all(1);
+    info.set_robot_id(std::string(7, 0));
+    info.set_mode(1);
+    info.set_type(3);
+    info.set_map_x(7);
+    info.set_map_y(12);
+    QVERIFY(deliver(network, "MapClickInfo", info));
+    QCOMPARE(marker->property("text").toString(), QStringLiteral("◎ 警戒"));
+    QCOMPARE(marker->property("worldX").toDouble(), 0.25);
+    QCOMPARE(marker->property("worldY").toDouble(), 0.8);
+    auto *small = findQuickItem(mini->rootObject(), [](QQuickItem *item) {
+      return item->property("markType").toInt() == 3;
+    });
+    QVERIFY(small);
+    QCOMPARE(small->property("normX").toDouble(), 0.25);
+    QCOMPARE(small->property("normY").toDouble(), 0.8);
+    info.set_mode(2);
+    info.set_enemy_id(107);
+    info.set_type(1);
+    robomaster::RobotPosition pos;
+    pos.set_robot_id(107);
+    pos.set_x(14);
+    pos.set_y(3);
+    QVERIFY(deliver(network, "RobotPosition", pos));
+    QVERIFY(deliver(network, "MapClickInfo", info));
+    QCOMPARE(marker->property("text").toString(), QStringLiteral("◎ 攻击"));
+    QCOMPARE(marker->property("worldX").toDouble(), 0.5);
+    QCOMPARE(marker->property("worldY").toDouble(), 0.2);
+    QTRY_VERIFY_WITH_TIMEOUT(!marker->isVisible(), 2500);
+  }
+
   void testFieldControlSnapshotsAndEventsInBothMaps() {
     RM::MainWindow window(nullptr, /*startBackgroundServices=*/false);
     auto *game = window.findChild<GameData *>();

@@ -12,6 +12,7 @@
 
 // --- 头文件包含 ---
 #include "NetworkManager.h"
+#include "MapClickProtocol.h"
 #include "../core/CustomDataTypes.h"  // 自定义数据结构定义
 #include "../core/LogFileNaming.h"
 #include "../config/ConfigManager.h" // 配置管理器，获取服务器 IP 和端口
@@ -73,7 +74,7 @@ QByteArray serializeMessage(const MessageT &message) {
 QString mqttTopicForMessage(const robomaster::RoboMasterMessage &message) {
   switch (message.payload_case()) {
   case robomaster::RoboMasterMessage::kMapClick:
-    return QStringLiteral("MapClickInfoNotify");
+    return QStringLiteral("MapClickCmd");
   case robomaster::RoboMasterMessage::kCommonCommand:
     return QStringLiteral("CommonCommand");
   default:
@@ -365,8 +366,21 @@ void NetworkManager::sendData(const robomaster::RoboMasterMessage &message,
     QByteArray payload;
     switch (message.payload_case()) {
     case robomaster::RoboMasterMessage::kMapClick:
-      payload = serializeMessage(message.map_click());
-      break;
+    {
+      // 旧封装只作为调用入口，所有 MQTT 上行均重新编码为 MapClickCmd。
+      const auto &legacy = message.map_click();
+      QList<quint32> targets;
+      if (legacy.robot_id().size() != 7 || legacy.is_send_all() > 2 ||
+          (legacy.mode() != 1 && legacy.mode() != 2) ||
+          (legacy.mode() == 2) != (legacy.enemy_id() != 0))
+        return;
+      for (unsigned char id : legacy.robot_id())
+        if (id)
+          targets.append(id);
+      sendMapClickCommand(targets, legacy.map_x(), legacy.map_y(), legacy.type(),
+                          legacy.ascii(), legacy.enemy_id(), legacy.is_send_all());
+      return;
+    }
     case robomaster::RoboMasterMessage::kCommonCommand:
       payload = serializeMessage(message.common_command());
       break;
@@ -412,7 +426,7 @@ void NetworkManager::sendData(const robomaster::RoboMasterMessage &message,
 /**
  * @brief 发送地图标记消息
  * @details 旧版 UDP 接口。
- *          官方 V1.3.0 MQTT 模式下应改用 MapClickInfoNotify。
+ *          官方 V1.3.0 MQTT 模式下应改用 MapClickCmd。
  *
  * @param x    标记点 X 坐标
  * @param y    标记点 Y 坐标
@@ -826,44 +840,39 @@ bool NetworkManager::publishKeyboardMouse(
 bool NetworkManager::sendMapClickInfo(quint32 targetRobotId, float x, float y,
                                       int type, int ascii, int enemyId,
                                       bool sendAll) {
-#ifdef RM_HAS_MQTT
-  robomaster::MapClickInfoNotify notify;
-  notify.set_is_send_all((sendAll || targetRobotId == 0) ? 1 : 0);
+  const bool broadcast = sendAll || targetRobotId == 0;
+  return sendMapClickCommand(broadcast ? QList<quint32>{} : QList<quint32>{targetRobotId},
+                             x, y, type, ascii, enemyId, broadcast ? 1 : 0);
+}
 
-  // robot_id 是 7 字节目标 ID 列表，不是位图。红方写 1..7，蓝方写
-  // 101..107，未使用位置补 0。
-  QByteArray robotIds(7, 0);
-  if (!sendAll && targetRobotId > 0 && targetRobotId <= 107) {
-    robotIds[0] = static_cast<char>(targetRobotId & 0xff);
-  }
-  notify.set_robot_id(robotIds.constData(), robotIds.size());
-  notify.set_mode(enemyId > 0 ? 2 : 1);
-  notify.set_enemy_id(static_cast<uint32_t>(std::max(0, enemyId)));
-  notify.set_ascii(static_cast<uint32_t>(std::max(0, ascii)));
-  notify.set_type(static_cast<uint32_t>(std::clamp(type, 1, 4)));
-  notify.set_map_x(x);
-  notify.set_map_y(y);
-
-  const QByteArray payload = serializeMessage(notify);
-  if (payload.isEmpty()) {
-    qWarning() << "NetworkManager: Failed to serialize MapClickInfoNotify protobuf";
+bool NetworkManager::sendMapClickCommand(const QList<quint32> &targets,
+                                         float x, float y, int type, int ascii,
+                                         int enemyId, int scope) {
+  if (targets.size() > 7)
     return false;
+  std::string ids(7, 0);
+  for (int i = 0; i < targets.size(); ++i) {
+    if (!MapClickProtocol::validId(targets[i]))
+      return false;
+    ids[i] = static_cast<char>(targets[i]);
   }
-
-  if (publishControl(QStringLiteral("MapClickInfoNotify"), payload)) {
+  robomaster::MapClickCmd cmd;
+  cmd.set_is_send_all(scope);
+  cmd.set_robot_id(ids);
+  cmd.set_mode(enemyId != 0 ? 2 : 1);
+  cmd.set_enemy_id(enemyId);
+  cmd.set_ascii(ascii);
+  cmd.set_type(type);
+  cmd.set_map_x(x);
+  cmd.set_map_y(y);
+  if (!MapClickProtocol::valid(cmd))
+    return false;
+#ifdef RM_HAS_MQTT
+  const QByteArray payload = serializeMessage(cmd);
+  if (!payload.isEmpty() && publishControl(QStringLiteral("MapClickCmd"), payload)) {
     emit dataSent(payload);
     return true;
   }
-
-#else
-  Q_UNUSED(targetRobotId);
-  Q_UNUSED(x);
-  Q_UNUSED(y);
-  Q_UNUSED(type);
-  Q_UNUSED(ascii);
-  Q_UNUSED(enemyId);
-  Q_UNUSED(sendAll);
-  qWarning() << "NetworkManager: MQTT not available in this build, dropping MapClickInfoNotify";
 #endif
   return false;
 }
@@ -1149,6 +1158,7 @@ QStringList NetworkManager::mqttTopics() {
       "Event",                  // 事件通知
       "RobotInjuryStat",        // 伤害统计
       "RobotRespawnStatus",     // 复活状态
+      "MapClickInfo",           // 地图指令下行
       "RobotStaticStatus",      // 机器人静态状态
       "RobotDynamicStatus",     // 机器人实时数据
       "RobotModuleStatus",      // 机器人模块状态
@@ -1309,6 +1319,17 @@ void NetworkManager::processMqttMessage(const QString &topic,
                        static_cast<int>(msg.total_damage())}});
       m_gameData->updateRobotInjury(msg);
     }
+  } else if (topic == "RobotPerformanceSelectionSync") {
+    robomaster::RobotPerformanceSelectionSync msg;
+    if (msg.ParseFromArray(payload.constData(), payload.size()))
+      m_gameData->updatePerformanceSelection(msg);
+    else
+      qWarning() << "Invalid RobotPerformanceSelectionSync payload";
+  } else if (topic == "MapClickInfo") {
+    robomaster::MapClickInfo msg;
+    if (!msg.ParseFromArray(payload.constData(), payload.size()) ||
+        !m_gameData->updateMapClick(msg))
+      qWarning() << "Ignored invalid or unlocatable MapClickInfo";
   } else if (topic == "RobotStaticStatus") {
     robomaster::RobotStaticStatus msg;
     if (msg.ParseFromArray(payload.data(), payload.size())) {

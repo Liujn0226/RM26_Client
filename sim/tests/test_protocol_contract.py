@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import unittest
+from types import SimpleNamespace
 
 from google.protobuf import descriptor_pb2
 
@@ -41,6 +42,24 @@ class ProtocolContractTest(unittest.TestCase):
             lambda topic, payload, qos=1: published.append((topic, payload, qos))
         )
         return publisher, published
+
+    def test_map_command_echo_uses_2027_topics_and_field_numbers(self):
+        publisher, published = self._publisher()
+        cmd = pb.MapClickCmd(is_send_all=0, robot_id=bytes([101, 107, 0, 0, 0, 0, 0]),
+                             mode=1, type=3, map_x=0, map_y=7.5)
+        def send():
+            publisher._on_message(None, None, SimpleNamespace(
+                topic="MapClickCmd", payload=cmd.SerializeToString()))
+        send()
+        cmd.mode, cmd.enemy_id, cmd.type = 2, 3, 1
+        send()
+        cmd.robot_id = b"bad"
+        send()
+        self.assertEqual([topic for topic, _, _ in published], ["MapClickInfo"] * 2)
+        first, second = [pb.MapClickInfo.FromString(raw) for _, raw, _ in published]
+        self.assertTrue(first.HasField("map_x"))
+        self.assertEqual((first.mode, first.type), (1, 3))
+        self.assertEqual((second.mode, second.type, second.enemy_id), (2, 1, 3))
 
     def test_camera_fragment_budget_includes_packet_id(self):
         for requested in (None, 300, 512):

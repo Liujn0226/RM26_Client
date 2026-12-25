@@ -45,7 +45,7 @@ typedef int MQTTClient_deliveryToken;
  * @brief MQTT 客户端管理器
  * @details 实现 MQTT 发布/订阅通信，用于自定义客户端协议。
  *          - 订阅：GameStatus、GlobalUnitStatus、RobotDynamicStatus 等
- *          - 发布：CommonCommand、MapClickInfoNotify、CustomControl 等
+ *          - 发布：CommonCommand、MapClickCmd、CustomControl 等
  */
 class MqttManager : public QObject {
   Q_OBJECT

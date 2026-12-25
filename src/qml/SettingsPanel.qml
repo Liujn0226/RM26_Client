@@ -40,6 +40,9 @@ Rectangle {
     property int comboBoxHeight: root.height*0.07 // 统一下拉框高度，避免破坏现有布局结构
     property string selectedRobotType: ""
     property string activeRobotLabel: ""
+    property int performanceRobotId: -1
+    property string sentrySelectionText: "自动"
+    onSentrySelectionTextChanged: applyComboTextSilently(operationComboBox, sentrySelectionText)
     property string chassisSelectionText: "初始设置"    //底盘类型文本
     property string shooterSelectionText: "初始设置"    //发射机构类型文本
     readonly property bool hasActiveRobot: activeRobotLabel !== ""
@@ -929,6 +932,7 @@ Rectangle {
                             Layout.preferredHeight: root.comboBoxHeight
                             model: ["自动", "半自动"]
                             onCurrentTextChanged: {
+                                root.sentrySelectionText = currentText
                                 root.emitPerformanceSelectionIfReady()
                             }
                             background: Rectangle {

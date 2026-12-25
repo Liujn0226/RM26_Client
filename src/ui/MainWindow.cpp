@@ -919,6 +919,8 @@ void MainWindow::setupConnections() {
       checkDartHitViewSwitch();
     }
   });
+  connect(m_gameData, &GameData::performanceSelectionUpdated, this,
+          &MainWindow::syncSettingsPanelState);
   connect(m_gameData, &GameData::myRobotUpdated, this, [this]() {
     updateCurrentRobotPanel();
     // Robot telemetry also arrives when the hint is unchanged. Restacking
@@ -4168,11 +4170,19 @@ void MainWindow::syncSettingsPanelState() {
     return;
   }
 
-  const RobotData *currentRobot = m_gameData->getCurrentRobot();
-  if (!currentRobot) {
-    return;
+  if (root->property("performanceRobotId").toInt() != currentRobotId) {
+    root->setProperty("performanceRobotId", int(currentRobotId));
+    root->setProperty("chassisSelectionText", QStringLiteral("初始设置"));
+    root->setProperty("shooterSelectionText", QStringLiteral("初始设置"));
+    root->setProperty("sentrySelectionText", QStringLiteral("自动"));
   }
-  //当比赛开始后才由系统设置性能
+  const RobotData *currentRobot = m_gameData->getCurrentRobot();
+  if (!currentRobot)
+    return;
+  if (currentRobot->sentryControlSelection >= 0)
+    root->setProperty("sentrySelectionText", currentRobot->sentryControlSelection
+                         ? QStringLiteral("半自动") : QStringLiteral("自动"));
+  // 静态状态只在比赛中兜底，主动同步在任意阶段均有效。
   const bool allowProtocolPerformanceSync =
       m_gameData->getCurrentStage() == GameStage::BATTLE;
   //获取底盘类型文本（协议）
@@ -4199,14 +4209,14 @@ void MainWindow::syncSettingsPanelState() {
       currentShooterText.isEmpty() ||
       currentShooterText == QStringLiteral("初始设置");
   //未设置底盘类型且比赛开始 ，系统系统自动设置
-  if (allowProtocolPerformanceSync && hasProtocolChassis && chassisPanelStillInitial &&
+  if (!currentRobot->chassisSelectionConfirmed && allowProtocolPerformanceSync && hasProtocolChassis && chassisPanelStillInitial &&
       currentChassisText != protocolChassisText) {
     m_gameData->addSystemMessage(
         QStringLiteral("未选择底盘性能，已被系统设置为“%1”")
             .arg(protocolChassisText),
         QStringLiteral("#FFFFFF"));
   }
-  if (allowProtocolPerformanceSync && hasProtocolShooter && shooterPanelStillInitial &&
+  if (!currentRobot->shooterSelectionConfirmed && allowProtocolPerformanceSync && hasProtocolShooter && shooterPanelStillInitial &&
       currentShooterText != protocolShooterText) {
     m_gameData->addSystemMessage(
         QStringLiteral("未选择发射机构类型，已被系统设置为“%1”")
@@ -4215,12 +4225,12 @@ void MainWindow::syncSettingsPanelState() {
   }
 
   const QString nextChassisText =
-      (allowProtocolPerformanceSync && hasProtocolChassis)
+      (currentRobot->chassisSelectionConfirmed || (allowProtocolPerformanceSync && hasProtocolChassis))
           ? protocolChassisText
           : (currentChassisText.isEmpty() ? QStringLiteral("初始设置")
                                           : currentChassisText);
   const QString nextShooterText =
-      (allowProtocolPerformanceSync && hasProtocolShooter)
+      (currentRobot->shooterSelectionConfirmed || (allowProtocolPerformanceSync && hasProtocolShooter))
           ? protocolShooterText
           : (currentShooterText.isEmpty() ? QStringLiteral("初始设置")
                                           : currentShooterText);

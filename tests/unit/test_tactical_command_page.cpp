@@ -67,6 +67,7 @@ public:
 signals:
   void currentRobotIdChanged();
   void heroFrameUpdated();
+  void mapClickReceived(double worldX, double worldY, int type, int ascii);
 
 private:
   int m_currentRobotId = 1;

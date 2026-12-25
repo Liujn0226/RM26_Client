@@ -247,6 +247,31 @@ Rectangle {
     // 地图区域
     Rectangle {
         id: mapArea
+        Text {
+            id: commandMarker
+            objectName: "tacticalCommandMarker"
+            property real worldX: 0
+            property real worldY: 0
+            x: root.mapNormX(worldX) * mapArea.width - width / 2
+            y: (1 - root.mapNormY(worldY)) * mapArea.height - height / 2
+            z: 20
+            color: "#ffe066"
+            style: Text.Outline
+            styleColor: "black"
+            font.bold: true
+            visible: markerExpiry.running
+            Timer { id: markerExpiry; interval: 1500 }
+            Connections {
+                target: root.gameDataContext
+                function onMapClickReceived(worldX, worldY, type, ascii) {
+                    commandMarker.worldX = worldX
+                    commandMarker.worldY = worldY
+                    commandMarker.text = "◎ " + ["", "攻击", "防御", "警戒",
+                        ascii >= 32 && ascii < 127 ? String.fromCharCode(ascii) : "自定义"][type]
+                    markerExpiry.restart()
+                }
+            }
+        }
         anchors.top: parent.top; anchors.topMargin: 24 * root.visualScale
         anchors.left: parent.left; anchors.leftMargin: 4 * root.visualScale
         anchors.right: parent.right; anchors.rightMargin: 4 * root.visualScale

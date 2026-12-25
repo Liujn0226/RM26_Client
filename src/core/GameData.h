@@ -42,6 +42,8 @@ class RadarInfoToClient;
 class RobotPathPlanInfo;
 class RobotInjuryStat;
 class RobotModuleStatus; // 模块状态 Protobuf 前向声明
+class RobotPerformanceSelectionSync;
+class MapClickInfo;
 class RobotStaticStatus;
 class RobotDynamicStatus;
 class TechCoreMotionStateSync;
@@ -239,6 +241,9 @@ struct RobotData {
 
   quint8 heroRigMode;        //英雄机器人机构类型
   quint8 infantry17mmMode;    //步兵机器人机构类型
+  bool shooterSelectionConfirmed = false;
+  bool chassisSelectionConfirmed = false;
+  int sentryControlSelection = -1; // 未收到同步，0 自动，1 半自动
   quint8 shooterPerformanceSelection; // 性能体系-发射机构
   quint8 chassisPerformanceSelection; //性能体系-底盘类型
 
@@ -779,6 +784,12 @@ public:
       return;
     const bool teamChanged = (m_currentRobotId >= 100) != (robotId >= 100);
     m_currentRobotId = robotId;
+    if (auto *robot = findRobotById(robotId)) {
+      robot->shooterSelectionConfirmed = robot->chassisSelectionConfirmed = false;
+      robot->shooterPerformanceSelection = robot->chassisPerformanceSelection = 0;
+      robot->sentryControlSelection = -1;
+    }
+    emit performanceSelectionUpdated();
     emit myRobotUpdated();
     if (teamChanged) {
       emit currentTeamEconomyChanged();
@@ -1120,6 +1131,8 @@ public:
   void updateGlobalUnitStatusInternal(const robomaster::GlobalUnitStatusInternal &data);
 
   //更新机器人Static和Dynamic状态
+  void updatePerformanceSelection(const robomaster::RobotPerformanceSelectionSync &data);
+  bool updateMapClick(const robomaster::MapClickInfo &data);
   void updateRobotStaticStatus(const robomaster::RobotStaticStatus &data);
   void updateRobotDynamicStatus(const robomaster::RobotDynamicStatus &data);
 
@@ -1277,6 +1290,8 @@ signals:
   void exchangeCountsUpdated();
 
   // 数据更新信号
+  void performanceSelectionUpdated();
+  void mapClickReceived(double worldX, double worldY, int type, int ascii);
   void robotDataUpdated(quint8 robotId);
   void myRobotUpdated(); // 新增信号：主视角机器人数据更新
   void baseHealthUpdated(TeamColor team);

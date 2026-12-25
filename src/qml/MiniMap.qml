@@ -185,6 +185,9 @@ Item {
     // 自动同步 GameData 数据到本地模型
     Connections {
         target: root.gameDataContext
+        function onMapClickReceived(worldX, worldY, type, ascii) {
+            root.addCommandMarker(worldX, worldY, type, ascii >= 32 && ascii < 127 ? String.fromCharCode(ascii) : "")
+        }
         function onRobotPositionUpdated(robotId, posX, posY, angle, isHighLight) {
             Qt.callLater(root.reloadMarkersFromGameData);
         }
@@ -312,10 +315,18 @@ Item {
     function addCommandMarker(x, y, markType, label) {
         root.commandMarkerNowMs = Date.now();
         cleanupExpiredCommandMarkers();
+        // 本地点击与服务端回显共用一个标记。
+        for (let i = commandMarkersModel.count - 1; i >= 0; --i) {
+            let old = commandMarkersModel.get(i)
+            if (old.markType === markType && Math.abs(old.normX - x) < 0.0001
+                    && Math.abs(old.normY - y) < 0.0001)
+                commandMarkersModel.remove(i)
+        }
         commandMarkersModel.append({
             "normX": Math.max(0.0, Math.min(1.0, Number(x))),
             "normY": Math.max(0.0, Math.min(1.0, Number(y))),
             "markType": Number(markType),
+            "customLabel": markType === 4 ? String(label || "★") : "",
             "bornAt": root.commandMarkerNowMs,
             "expiresAt": root.commandMarkerNowMs + 1500
         });
@@ -675,6 +686,7 @@ Item {
             required property real normX
             required property real normY
             required property int markType
+            required property string customLabel
             required property double bornAt
             required property double expiresAt
 
@@ -710,6 +722,12 @@ Item {
                 scale: commandMarker.ageMs < 360 ? 0.65 + (Math.max(0, commandMarker.ageMs) / 360.0) * 0.95 : 1.6
             }
 
+            Text {
+                anchors.centerIn: parent
+                text: commandMarker.customLabel
+                color: "white"
+                font.bold: true
+            }
             Image {
                 anchors.centerIn: parent
                 source: root.markerSource(commandMarker.markType)

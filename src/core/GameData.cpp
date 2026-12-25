@@ -9,6 +9,7 @@
  */
 
 #include "GameData.h"
+#include "../network/MapClickProtocol.h"
 #include "TimedEventRules.h"
 #include "robomaster.pb.h"
 #include "GameConstants.h"
@@ -1905,6 +1906,57 @@ void GameData::updateGlobalUnitStatusInternal(const robomaster::GlobalUnitStatus
   emitDataChanged();
 }
 
+void GameData::updatePerformanceSelection(
+    const robomaster::RobotPerformanceSelectionSync &data) {
+  // Sync 不携带机器人编号，必须绑定当前登录身份。
+  auto *robot = findRobotById(m_currentRobotId);
+  if (!robot)
+    return;
+  bool changed = false;
+  if (data.has_shooter() && data.shooter() <= 4) {
+    changed |= !robot->shooterSelectionConfirmed ||
+               robot->shooterPerformanceSelection != data.shooter();
+    robot->shooterPerformanceSelection = data.shooter();
+    robot->shooterSelectionConfirmed = true;
+  }
+  if (data.has_chassis() && data.chassis() <= 4) {
+    changed |= !robot->chassisSelectionConfirmed ||
+               robot->chassisPerformanceSelection != data.chassis();
+    robot->chassisPerformanceSelection = data.chassis();
+    robot->chassisSelectionConfirmed = true;
+  }
+  if (data.has_sentry_control() && data.sentry_control() <= 1) {
+    changed |= robot->sentryControlSelection != int(data.sentry_control());
+    robot->sentryControlSelection = int(data.sentry_control());
+  }
+  if (changed) {
+    emit performanceSelectionUpdated();
+    emit robotDataUpdated(m_currentRobotId);
+    emit myRobotUpdated();
+    emitDataChanged();
+  }
+}
+
+bool GameData::updateMapClick(const robomaster::MapClickInfo &data) {
+  if (!RM::MapClickProtocol::valid(data))
+    return false;
+  double x = data.map_x(), y = data.map_y();
+  if (data.mode() == 2) {
+    const auto *target = findRobotById(quint8(data.enemy_id()));
+    if (!target || (data.enemy_id() >= 100) == (m_currentRobotId >= 100))
+      return false;
+    const int timeout = target->coordinatesFromRadar ? kRadarTimeoutMs : kRobotPositionTimeoutMs;
+    if (target->coordinateFreshness.state(timeout) != TelemetryTiming::Fresh)
+      return false; // 未知或过期目标不能画在地图原点
+    x = target->posX;
+    y = target->posY;
+  }
+  if (!RM::MapClickProtocol::validPoint(x, y))
+    return false;
+  emit mapClickReceived(x / 28.0, y / 15.0, data.type(), data.ascii());
+  return true;
+}
+
 void GameData::updateRobotStaticStatus(const robomaster::RobotStaticStatus &data) {
   //MQTT协议绑定
   const RobotType parsedType =
@@ -1956,10 +2008,16 @@ void GameData::updateRobotStaticStatus(const robomaster::RobotStaticStatus &data
     robot->maxPower = static_cast<quint16>(data.max_power());
     robot->maxBufferEnergy = static_cast<quint16>(data.max_buffer_energy());
     robot->maxChassisEnergy = static_cast<quint16>(data.max_chassis_energy());
-    robot->shooterPerformanceSelection =
-        static_cast<quint8>(data.performance_system_shooter());
-    robot->chassisPerformanceSelection =
-        static_cast<quint8>(data.performance_system_chassis());
+    if (data.has_performance_system_shooter() && data.performance_system_shooter() <= 4) {
+      if (!robot->shooterSelectionConfirmed)
+        robot->shooterPerformanceSelection = data.performance_system_shooter();
+      robot->shooterLocked = data.performance_system_shooter() == 0;
+    }
+    if (data.has_performance_system_chassis() && data.performance_system_chassis() <= 4) {
+      if (!robot->chassisSelectionConfirmed)
+        robot->chassisPerformanceSelection = data.performance_system_chassis();
+      robot->chassisEnabled = data.performance_system_chassis() != 0;
+    }
     const bool previousEngineConnected =
         robot->isClientConnected || robot->isControllerConnected;
     const RobotStatus previousStatus = robot->status;
@@ -1967,8 +2025,6 @@ void GameData::updateRobotStaticStatus(const robomaster::RobotStaticStatus &data
     robot->tabStaticConnected = (data.connection_state() == 1);
     robot->isClientConnected = engineConnected;
     robot->isControllerConnected = engineConnected;
-    robot->chassisEnabled = (robot->chassisPerformanceSelection != 0);
-    robot->shooterLocked = (robot->shooterPerformanceSelection == 0);
 
     // RobotStaticStatus 只要下发就说明机器人在场内已注册。
     // connection_state=0 只表示硬件连接暂时断开，不应直接标记为 OFFLINE。

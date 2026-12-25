@@ -241,7 +241,7 @@ public:
   /**
    * @brief 发送地图标记
    * @details 旧版 UDP 接口，仅用于历史兼容。
-   *          官方 MQTT 模式下应使用 `MapClickInfoNotify`。
+   *          官方 MQTT 模式下应使用 `MapClickCmd`。
    *
    * @param x    标记点 X 坐标 (地图坐标系)
    * @param y    标记点 Y 坐标 (地图坐标系)
@@ -257,6 +257,8 @@ public:
    * @param x             地图 X 坐标（米）
    * @param y             地图 Y 坐标（米）
    */
+  bool sendMapClickCommand(const QList<quint32> &targets, float x, float y,
+                           int type, int ascii, int enemyId, int scope);
   bool sendMapClickInfo(quint32 targetRobotId, float x, float y, int type = 1,
                         int ascii = 0, int enemyId = 0,
                         bool sendAll = false);

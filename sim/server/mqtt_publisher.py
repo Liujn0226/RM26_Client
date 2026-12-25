@@ -149,7 +149,7 @@ class MQTTPublisher:
             for topic in (
                 "KeyboardMouseControl",
                 "CustomControl",
-                "MapClickInfoNotify",
+                "MapClickCmd",
                 "AssemblyCommand",
                 "RobotPerformanceSelectionCommand",
                 "CommonCommand",
@@ -177,7 +177,7 @@ class MQTTPublisher:
         if topic not in {
             "KeyboardMouseControl",
             "CustomControl",
-            "MapClickInfoNotify",
+            "MapClickCmd",
             "AssemblyCommand",
             "RobotPerformanceSelectionCommand",
             "CommonCommand",
@@ -221,17 +221,36 @@ class MQTTPublisher:
                 print(f"MQTTPublisher: CustomControl parse error - {e}")
             return
 
-        if topic == "MapClickInfoNotify":
+        if topic == "MapClickCmd":
             try:
-                map_click = pb.MapClickInfoNotify()
+                map_click = pb.MapClickCmd()
                 map_click.ParseFromString(payload)
+                # TODO(2027-errata): 与客户端一致，#3 mode / #6 type。
+                def valid_id(value):
+                    return 1 <= value <= 7 or 101 <= value <= 107
+
+                ids = map_click.robot_id
+                if (len(ids) != 7 or any(i and not valid_id(i) for i in ids)
+                        or map_click.is_send_all > 2 or (not map_click.is_send_all and not any(ids))
+                        or not 1 <= map_click.type <= 4 or map_click.ascii > 127):
+                    return
+                if map_click.mode == 1:
+                    if not (map_click.HasField("map_x") and map_click.HasField("map_y")
+                            and 0 <= map_click.map_x <= 28 and 0 <= map_click.map_y <= 15):
+                        return
+                elif map_click.mode != 2 or not valid_id(map_click.enemy_id):
+                    return
+                info = pb.MapClickInfo()
+                for field, value in map_click.ListFields():
+                    setattr(info, field.name, value)
+                self._publish("MapClickInfo", info.SerializeToString())
                 print(
-                    "MQTTPublisher: MapClickInfoNotify "
+                    "MQTTPublisher: MapClickCmd "
                     f"mode={map_click.mode} type={map_click.type} enemy_id={map_click.enemy_id} "
                     f"map=({map_click.map_x:.2f},{map_click.map_y:.2f})"
                 )
             except Exception as e:
-                print(f"MQTTPublisher: MapClickInfoNotify parse error - {e}")
+                print(f"MQTTPublisher: MapClickCmd parse error - {e}")
             return
 
         if topic == "AssemblyCommand":

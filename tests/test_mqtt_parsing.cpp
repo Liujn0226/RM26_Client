@@ -370,15 +370,20 @@ void TestMqttParsing::testMqttParsing() {
     QVERIFY(true);
   }
 
-  // MapClickInfoNotify
+  // MapClickInfo
   {
-    robomaster::MapClickInfoNotify msg;
+    robomaster::MapClickInfo msg;
     msg.set_is_send_all(1);
     QByteArray ids(7, 0);
     ids[0] = 1;
     msg.set_robot_id(ids.constData(), ids.size());
     msg.set_mode(1);
-    sendAndPrint(QStringLiteral("MapClickInfoNotify"), msg);
+    msg.set_type(3);
+    msg.set_map_x(14);
+    msg.set_map_y(7.5);
+    QSignalSpy marks(&gd, &GameData::mapClickReceived);
+    sendAndPrint(QStringLiteral("MapClickInfo"), msg);
+    QCOMPARE(marks.count(), 1);
     QVERIFY(true);
   }
 
