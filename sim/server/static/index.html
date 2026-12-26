@@ -4,19 +4,20 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>RoboMaster Simulation Server</title>
-    <link rel="stylesheet" href="style.css?v=20260809_03">
+    <title>RM27 赛事仿真控制舱</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="style.css?v=2027_04">
     <script src="/vendor/socket.io.min.js" defer></script>
     <script src="/vendor/vue.min.js" defer></script>
     <script src="/map_geometry.js?v=20260809_01" defer></script>
-    <script src="/app.js?v=20261210_01" defer></script>
+    <script src="/app.js?v=2027_04" defer></script>
 </head>
 
 <body>
     <div id="app">
         <header class="app-header">
             <div class="brand-lockup">
-                <span class="brand-eyebrow">RM26 // ARENA SYSTEMS</span>
+                <span class="brand-eyebrow">RM27 // ARENA SYSTEMS</span>
                 <div class="brand-title-row">
                     <span class="brand-mark" aria-hidden="true">R</span>
                     <div>
@@ -41,6 +42,78 @@
         </header>
 
         <main>
+            <section class="panel lab">
+                <h3>2027 联调台 <small>{{ broker.address }} · {{ broker.status }}</small>
+                    <span :class="broker.subscribed ? 'ok' : 'warn'">{{ broker.subscribed ? 'MQTT 已订阅' : 'MQTT 未就绪' }}</span>
+                </h3>
+                <p class="warn" role="alert" v-if="scenarioError">{{ scenarioError }}</p>
+                <p v-if="simulationIsActive">一键赛事演示正在控制比赛时钟。请停止并复位后再手动切换阶段。</p>
+                <div class="lab-grid">
+                    <article>
+                        <h4>比赛与闭锁 <b :class="{warn:gameStatus.current_stage===3}">{{ getStageName(gameStatus.current_stage) }} · {{ gameStatus.stage_countdown_sec }} s</b></h4>
+                        <fieldset :disabled="simulationIsActive || !connected">
+                            <button v-for="(label, id) in ['未开始','准备','自检','倒计时 5 s','比赛中','结算']"
+                                :key="id" @click="setMatchStage(id)" :class="{primary:gameStatus.current_stage===id}">{{ label }}</button>
+                            <button @click="setMatchStage(3, 0)">保持阶段 3 · 0 s</button>
+                        </fieldset>
+                        <p :class="{warn:gate.rejected}">{{ gameStatus.current_stage===3 ? '控制闭锁' : '最近一次闭锁' }} · 收到违规上行 {{ gate.rejected }} 条 {{ gate.last }}</p>
+                        <h4>飞镖致盲 <b>红 {{ blind.red }} s　蓝 {{ blind.blue }} s</b></h4>
+                        <select v-model.number="hitTarget" aria-label="飞镖命中目标">
+                            <option v-for="(target,index) in ['前哨站','基地固定','随机固定','随机移动','末端移动']" :value="index+1">{{ target }}</option>
+                        </select>
+                        <fieldset :disabled="simulationIsActive || gameStatus.current_stage!==4 || !broker.subscribed">
+                            <button @click="sendCommand('dart_hit',{team:'red',target_id:hitTarget})">红方命中蓝方</button>
+                            <button @click="sendCommand('dart_hit',{team:'blue',target_id:hitTarget})">蓝方命中红方</button>
+                        </fieldset>
+                    </article>
+                    <article>
+                        <h4>四级装配 <b>{{ assembly.result }}</b></h4>
+                        <p>重装 1 / 101 · 到位后 45 s · 双核心间隔 5 s</p>
+                        <fieldset :disabled="simulationIsActive || currentRobotId%100!==1 || gameStatus.current_stage!==4">
+                            <button :disabled="assembly.phase!=='idle'" @click="sendCommand('assembly',{action:'start'})">开始四级</button>
+                            <button :disabled="assembly.phase!=='moving'" @click="sendCommand('assembly',{action:'ready'})">核心到位</button>
+                            <button :disabled="assembly.phase==='idle'" @click="sendCommand('assembly',{action:'cancel'})">取消</button>
+                            <button @click="sendCommand('assembly',{action:'reset'})">复位</button>
+                            <button v-for="(step,i) in assembly.next" :key="i" :disabled="assembly.phase!=='active'||step==='已确认'"
+                                @click="sendCommand('assembly',{action:'step',core:i})">核心 {{ i ? 'B' : 'A' }} · {{ step }}</button>
+                        </fieldset>
+                        <p>总剩余 <b>{{ techCoreMotionState.remain_time_all == null ? '—' : techCoreMotionState.remain_time_all+' s' }}</b>
+                           　步骤剩余 <b>{{ techCoreMotionState.remain_time_step == null ? '—' : techCoreMotionState.remain_time_step+' s' }}</b></p>
+                        <h4>性能体系</h4>
+                        <fieldset :disabled="!connected">
+                            <select v-for="(opts,key) in {shooter:robotPerformanceShooterOptions,chassis:robotPerformanceChassisOptions,sentry_control:robotPerformanceSentryControlOptions}"
+                                :key="key" :aria-label="key" v-model.number="robotPerformanceForm[key]" @change="performanceDirty=true">
+                                <option v-for="opt in opts" :value="opt.value">{{ opt.label }}</option>
+                            </select>
+                            <button @click="sendRobotPerformanceSelection">同步性能</button>
+                        </fieldset>
+                    </article>
+                    <article>
+                        <h4>HEVC · UDP 3334 <b>{{ videoStatus.preparing ? '预编码中' : videoStatus.is_streaming ? videoStatus.fps+' FPS' : '已停止' }}</b></h4>
+                        <fieldset :disabled="!connected">
+                            <button @click="sendCommand('video_1080p60')" :disabled="videoStatus.is_streaming">1080p60 测试图</button>
+                            <button @click="stopStreaming" :disabled="!videoStatus.is_streaming">停止推流</button>
+                            <button @click="sendCommand('video_loss',{enabled:!videoStatus.loss})" :class="{danger:videoStatus.loss}">{{ videoStatus.loss?'关闭':'开启' }} 5% 随机丢包</button>
+                        </fieldset>
+                        <p>已发 {{ videoStatus.sent }} · 丢弃 {{ videoStatus.dropped }} / {{ videoStatus.attempted }} ({{ videoStatus.attempted ? (100*videoStatus.dropped/videoStatus.attempted).toFixed(2) : '0' }}%) · 错误 {{ videoStatus.errors }}</p>
+                        <p class="warn" v-if="videoStatus.error">{{ videoStatus.error }}</p>
+                        <h4>隔离 Broker <b>连接 {{ broker.connections }} 次</b></h4>
+                        <p v-if="!broker.managed">使用 --managed-broker 启动后可断网和发送样例。</p>
+                        <p v-else>模拟器恢复订阅 {{ broker.recovery == null ? '—' : broker.recovery+' ms' }} · 不含客户端</p>
+                        <fieldset :disabled="!connected || !broker.managed">
+                            <button @click="sendCommand('broker_restart')" :disabled="broker.status==='断网中'">断网 2 s 并重启</button>
+                            <button v-for="kind in ['sentry','dart']" :disabled="gameStatus.current_stage===3 || !broker.subscribed"
+                                @click="sendCommand('probe',{kind})">{{ kind==='dart'?'飞镖':'哨兵' }}上行样例</button>
+                        </fieldset>
+                    </article>
+                </div>
+                <details open>
+                    <summary>MQTT 收发记录 · 最新在上，回包表示 Broker 已转发</summary>
+                    <div class="lab-log">
+                        <div v-for="r in broker.records"><time>{{ r.time }}</time><b :class="{warn:r.direction==='违规上行'}">{{ r.direction }}</b><strong>{{ r.topic }}</strong><code>{{ r.detail }}</code></div>
+                    </div>
+                </details>
+            </section>
             <section id="simulationStage" class="panel simulation-stage" :class="{ 'is-fullscreen': isMapFullscreen }">
                 <div class="simulation-toolbar">
                     <div class="simulation-toolbar-heading">
@@ -801,19 +874,19 @@
                         <h4>机器人性能方案同步（默认发给登录机器人）</h4>
                         <div class="control-line">
                             <label>发射机构性能体系</label>
-                            <select v-model.number="robotPerformanceForm.shooter" @focus="isEditingRobotPerformanceForm=true" @blur="isEditingRobotPerformanceForm=false">
+                            <select v-model.number="robotPerformanceForm.shooter" @change="performanceDirty=true" @focus="isEditingRobotPerformanceForm=true" @blur="isEditingRobotPerformanceForm=false">
                                 <option v-for="option in robotPerformanceShooterOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
                             </select>
                         </div>
                         <div class="control-line">
                             <label>底盘性能体系</label>
-                            <select v-model.number="robotPerformanceForm.chassis" @focus="isEditingRobotPerformanceForm=true" @blur="isEditingRobotPerformanceForm=false">
+                            <select v-model.number="robotPerformanceForm.chassis" @change="performanceDirty=true" @focus="isEditingRobotPerformanceForm=true" @blur="isEditingRobotPerformanceForm=false">
                                 <option v-for="option in robotPerformanceChassisOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
                             </select>
                         </div>
                         <div class="control-line">
                             <label>哨兵控制方式选择</label>
-                            <select v-model.number="robotPerformanceForm.sentry_control" @focus="isEditingRobotPerformanceForm=true" @blur="isEditingRobotPerformanceForm=false">
+                            <select v-model.number="robotPerformanceForm.sentry_control" @change="performanceDirty=true" @focus="isEditingRobotPerformanceForm=true" @blur="isEditingRobotPerformanceForm=false">
                                 <option v-for="option in robotPerformanceSentryControlOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
                             </select>
                         </div>

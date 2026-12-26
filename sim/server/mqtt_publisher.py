@@ -20,6 +20,8 @@ MQTT数据发布器
 """
 
 import json
+from collections import deque
+from datetime import datetime
 import struct
 import threading
 import time
@@ -59,7 +61,7 @@ class MQTTPublisher:
     """
     MQTT 数据发布器
 
-    按照官方《RoboMaster 2026 通信协议 V2.0.0》的自定义客户端协议规范，
+    按照官方《RoboMaster 2027 通信协议 V1.0.0》的自定义客户端协议规范，
     通过 MQTT 发布比赛数据到客户端。
 
     主要 Topic:
@@ -124,7 +126,46 @@ class MQTTPublisher:
         self._last_respawn_snapshot = None
         self._publish_log_context = threading.local()
 
+        self.records = deque(maxlen=60)
+        self.subscribed_at = None
+        self.connections = 0
+        self._last_sync = {}
+        self._sync_lock = threading.Lock()
         self._init_client()
+
+    def record(self, direction, topic, detail):
+        self.records.append(dict(time=datetime.now().strftime("%H:%M:%S.%f")[:-3],
+                                 direction=direction, topic=topic, detail=detail))
+
+    def _on_subscribe(self, client, userdata, mid, granted_qos):
+        if any(q >= 128 for q in granted_qos):
+            self.record("失败", "Broker", "订阅被拒绝")
+            return
+        self.subscribed_at = time.monotonic()
+        self.record("连接", "Broker", f"第 {self.connections} 次连接，收到 SUBACK")
+
+    UPLINKS = ("KeyboardMouseControl", "CustomControl", "MapClickCmd",
+               "AssemblyCommand", "RobotPerformanceSelectionCommand", "CommonCommand",
+               "HeroDeployModeEventCommand", "RuneActivateCommand", "DartCommand",
+               "SentryCtrlCommand", "AirSupportCommand")
+    OBSERVED = ("SentryCtrlResult", "SentryStatusSync", "DartSelectTargetStatusSync",
+                "RobotPerformanceSelectionSync", "TechCoreMotionStateSync", "Event")
+
+    def probe(self, kind):
+        if not self.connected or not self.subscribed_at:
+            raise ValueError("请等 Broker 连接并完成订阅")
+        if self.state_manager.game_status["current_stage"] == 3:
+            raise ValueError("阶段 3 禁止发送示例指令")
+        if kind == "sentry":
+            message = pb.SentryCtrlCommand(command_id=7)
+        elif kind == "dart":
+            message = pb.DartCommand(target_id=1, open=True, launch_confirm=False)
+        else:
+            raise ValueError("未知的上行样例")
+        topic = message.DESCRIPTOR.name
+        if self.client.publish(topic, message.SerializeToString(), qos=0).rc != 0:
+            raise ValueError("样例发送失败")
+        self.record("模拟上行", topic, "Web 样例已提交，不代表客户端发包")
 
     def _init_client(self):
         """初始化 MQTT 客户端"""
@@ -136,6 +177,8 @@ class MQTTPublisher:
         self.client.on_connect = self._on_connect
         self.client.on_disconnect = self._on_disconnect
         self.client.on_message = self._on_message
+        self.client.on_subscribe = self._on_subscribe
+        self.client.reconnect_delay_set(min_delay=0.2, max_delay=0.2)
 
     def _on_connect(self, client, userdata, flags, rc):
         """连接回调"""
@@ -145,49 +188,37 @@ class MQTTPublisher:
                 "MQTTPublisher: 已连接到 "
                 f"{self.broker_host}:{self.broker_port}, current_robot_id={self.current_robot_id}"
             )
-            # 订阅官方 V2.0.0 自定义客户端上行 topic
-            for topic in (
-                "KeyboardMouseControl",
-                "CustomControl",
-                "MapClickCmd",
-                "AssemblyCommand",
-                "RobotPerformanceSelectionCommand",
-                "CommonCommand",
-                "HeroDeployModeEventCommand",
-                "RuneActivateCommand",
-                "DartCommand",
-                "SentryCtrlCommand",
-                "AirSupportCommand",
-            ):
-                client.subscribe(topic)
+            self.connections += 1
+            # 同时订阅下行以记录 Broker 实际转发，不能将 publish 返回当成回包。
+            client.subscribe([(t, 1) for t in self.UPLINKS + self.OBSERVED])
         else:
             print(f"MQTTPublisher: 连接失败, rc={rc}")
 
     def _on_disconnect(self, client, userdata, rc):
         """断开连接回调"""
         self.connected = False
+        self.subscribed_at = None
+        self.record("断开", "Broker", f"rc={rc}")
         print(f"MQTTPublisher: 连接断开, rc={rc}")
 
     def _on_message(self, client, userdata, msg):
         """消息接收回调 - 处理客户端发来的控制指令"""
-        print(f"MQTTPublisher: 收到消息 [{msg.topic}]: {len(msg.payload)} bytes")
         topic = msg.topic
         payload = msg.payload
 
-        if topic not in {
-            "KeyboardMouseControl",
-            "CustomControl",
-            "MapClickCmd",
-            "AssemblyCommand",
-            "RobotPerformanceSelectionCommand",
-            "CommonCommand",
-            "HeroDeployModeEventCommand",
-            "RuneActivateCommand",
-            "DartCommand",
-            "SentryCtrlCommand",
-            "AirSupportCommand",
-        }:
+        if topic in self.OBSERVED:
+            self.record("下行收到", topic, self._format_publish_payload_for_log(topic, payload))
             return
+        if topic not in self.UPLINKS:
+            return
+        if getattr(msg, "retain", False):
+            self.record("拒绝", topic, "不执行保留指令")
+            return
+        if hasattr(self.state_manager, "reject_locked_uplink") and self.state_manager.reject_locked_uplink(topic):
+            self.record("违规上行", topic, "阶段 3 闭锁，已丢弃")
+            return
+        if topic in ("SentryCtrlCommand", "DartCommand", "AssemblyCommand", "RobotPerformanceSelectionCommand"):
+            self.record("上行收到", topic, self._format_publish_payload_for_log(topic, payload))
 
         cmd_type = None
         param = None
@@ -257,11 +288,14 @@ class MQTTPublisher:
             try:
                 command = pb.AssemblyCommand()
                 command.ParseFromString(payload)
-                print(
-                    "MQTTPublisher: AssemblyCommand "
-                    f"operation={command.operation} difficulty={command.difficulty}"
-                )
+                if not command.HasField("operation") or command.operation > 2:
+                    raise ValueError("缺少有效装配操作")
+                if command.operation == 0 and command.difficulty != 4:
+                    raise ValueError("此场景仅模拟四级装配")
+                self.state_manager.assembly_action(("start", "confirm", "cancel")[command.operation])
+                self.sync_scenarios(force="core")
             except Exception as e:
+                self.record("拒绝", topic, str(e))
                 print(f"MQTTPublisher: AssemblyCommand parse error - {e}")
             return
 
@@ -269,25 +303,17 @@ class MQTTPublisher:
             try:
                 command = pb.RobotPerformanceSelectionCommand()
                 command.ParseFromString(payload)
-                if hasattr(self.state_manager, "set_robot_performance_selection_sync"):
-                    self.state_manager.set_robot_performance_selection_sync(
-                        shooter=command.shooter,
-                        chassis=command.chassis,
-                        sentry_control=command.sentry_control,
-                    )
-                self.publish_robot_performance_selection_sync(
-                    {
-                        "shooter": int(command.shooter),
-                        "chassis": int(command.chassis),
-                        "sentry_control": int(command.sentry_control),
-                    }
+                self.state_manager.set_robot_performance_selection_sync(
+                    **{field.name: value for field, value in command.ListFields()}
                 )
+                self.sync_scenarios(force="performance")
                 print(
                     "MQTTPublisher: RobotPerformanceSelectionCommand "
                     f"shooter={command.shooter} chassis={command.chassis} "
                     f"sentry_control={command.sentry_control}"
                 )
             except Exception as e:
+                self.record("拒绝", topic, str(e))
                 print(
                     "MQTTPublisher: RobotPerformanceSelectionCommand parse error - "
                     f"{e}"
@@ -343,27 +369,23 @@ class MQTTPublisher:
                 command = pb.DartCommand()
                 command.ParseFromString(payload)
                 team_name = self._current_team_name()
+                if command.HasField("target_id") and not 1 <= command.target_id <= 5:
+                    raise ValueError("飞镖目标超出范围")
                 if hasattr(self.state_manager, "handle_dart_command"):
                     self.state_manager.handle_dart_command(
-                        command.target_id,
-                        command.open,
+                        command.target_id if command.HasField("target_id") else None,
+                        command.open if command.HasField("open") else None,
                         command.launch_confirm,
                         team_name,
                     )
-                dart_status = {}
-                if hasattr(self.state_manager, "get_dart_status"):
-                    dart_status = self.state_manager.get_dart_status(team_name)
-                self.publish_dart_select_target_status(
-                    dart_status.get("target_id", command.target_id),
-                    dart_status.get("open", 1 if command.open else 0),
-                    team=team_name,
-                )
+                self.sync_scenarios(force="dart")
                 print(
                     "MQTTPublisher: DartCommand "
                     f"target_id={command.target_id} open={command.open} "
                     f"launch_confirm={command.launch_confirm}"
                 )
             except Exception as e:
+                self.record("拒绝", topic, str(e))
                 print(f"MQTTPublisher: DartCommand parse error - {e}")
             return
 
@@ -377,10 +399,7 @@ class MQTTPublisher:
                     command_id=command.command_id,
                     result_code=result_code,
                 )
-                self.publish_sentry_ctrl_result(
-                    command_id=command.command_id,
-                    result_code=result_code,
-                )
+                self.publish_pending_sentry_ctrl_results()
                 self.publish_sentry_status_sync(
                     self.state_manager.get_sentry_status_sync()
                 )
@@ -402,6 +421,7 @@ class MQTTPublisher:
                     f"command_id={command.command_id} name={command_name}"
                 )
             except Exception as e:
+                self.record("拒绝", topic, str(e))
                 print(f"MQTTPublisher: SentryCtrlCommand parse error - {e}")
             return
 
@@ -609,8 +629,8 @@ class MQTTPublisher:
     def disconnect(self):
         """断开连接"""
         if self.client:
-            self.client.loop_stop()
             self.client.disconnect()
+            self.client.loop_stop()
 
     def start(self):
         """启动发布循环"""
@@ -638,6 +658,24 @@ class MQTTPublisher:
     # 发布循环
     # =========================================================================
 
+    def sync_scenarios(self, force=None):
+        # Web、Paho 和周期发布线程统一在加锁后取快照，防止旧状态后发。
+        with self._sync_lock:
+            if self.connected and self.subscribed_at is not None:
+                self._sync_snapshot(self.state_manager.get_state(), force)
+
+    def _sync_snapshot(self, state, force):
+        team = "blue" if state["currentRobotId"] >= 100 else "red"
+        for key, data, send in (
+            ("core", state["techCoreMotionState"], self.publish_tech_core_motion_state_sync),
+            ("performance", state["robotPerformanceSelectionSync"], self.publish_robot_performance_selection_sync),
+            ("dart", state["dartStatusByTeam"][team],
+             lambda item: self.publish_dart_select_target_status(item["target_id"], item["open"])),
+        ):
+            signature = (self.connections, state["currentRobotId"], data)
+            if (force == key or self._last_sync.get(key) != signature) and send(data):
+                self._last_sync[key] = signature
+
     def _publish_loop_5hz(self):
         """5Hz 发布循环 - GameStatus"""
         while self.running:
@@ -646,6 +684,7 @@ class MQTTPublisher:
                     state = self.state_manager.get_state()
                     with self._periodic_publish_log_scope():
                         self._publish_game_status(state)
+                    self.sync_scenarios()
                     self._publish_pending_warnings()
             except Exception as e:
                 print(f"MQTTPublisher: 5Hz 发布错误 - {e}")
@@ -713,9 +752,13 @@ class MQTTPublisher:
             else ""
         )
         if self.client and self.connected:
-            self.client.publish(topic, payload, qos=qos)
+            info = self.client.publish(topic, payload, qos=qos)
+            if info.rc != 0:
+                self.record("失败", topic, f"publish rc={info.rc}")
+                return False
             if should_log:
                 print(f"MQTTPublisher: 发布 [{topic}] qos={qos} payload={payload_log}")
+            return True
         else:
             if should_log:
                 print(
@@ -771,6 +814,8 @@ class MQTTPublisher:
     def _message_to_log_dict(cls, message: Message) -> dict:
         log_dict = {}
         for field in message.DESCRIPTOR.fields:
+            if field.has_presence and not message.HasField(field.name):
+                continue
             value = getattr(message, field.name)
             is_repeated = getattr(field, "label", None) == getattr(field, "LABEL_REPEATED", None)
             if not is_repeated:
@@ -1354,11 +1399,11 @@ class MQTTPublisher:
             msg.move_state = int(state.get("move_state", 0))
             msg.rotate_state = int(state.get("rotate_state", 0))
             msg.enemy_core_status = int(state.get("enemy_core_status", 0))
-            msg.remain_time_all = int(state.get("remain_time_all", 0))
-            msg.remain_time_step = int(state.get("remain_time_step", 0))
+            for key in ("remain_time_all", "remain_time_step"):
+                if key in state:
+                    setattr(msg, key, int(state[key]))
 
-            self._publish("TechCoreMotionStateSync", msg.SerializeToString())
-            return True
+            return self._publish("TechCoreMotionStateSync", msg.SerializeToString())
         except Exception as e:
             print(
                 f"MQTTPublisher: publish TechCoreMotionStateSync failed - {e}"
@@ -1406,8 +1451,7 @@ class MQTTPublisher:
             msg.shooter = max(0, int(state.get("shooter", 1)))
             msg.chassis = max(0, int(state.get("chassis", 1)))
             msg.sentry_control = max(0, int(state.get("sentry_control", 0)))
-            self._publish("RobotPerformanceSelectionSync", msg.SerializeToString())
-            return True
+            return self._publish("RobotPerformanceSelectionSync", msg.SerializeToString())
         except Exception as e:
             print(
                 "MQTTPublisher: publish RobotPerformanceSelectionSync failed - "
@@ -1515,8 +1559,7 @@ class MQTTPublisher:
             msg = pb.DartSelectTargetStatusSync()
             msg.target_id = max(0, int(target_id))
             msg.open = max(0, int(open_state))
-            self._publish("DartSelectTargetStatusSync", msg.SerializeToString())
-            return True
+            return self._publish("DartSelectTargetStatusSync", msg.SerializeToString())
         except Exception as e:
             print(
                 "MQTTPublisher: publish DartSelectTargetStatusSync failed - "
@@ -1538,7 +1581,7 @@ class MQTTPublisher:
             print(f"MQTTPublisher: publish SentryCtrlResult failed - {e}")
             return False
 
-    def _publish_pending_sentry_ctrl_results(self):
+    def publish_pending_sentry_ctrl_results(self):
         if pb is None or not hasattr(self.state_manager, "get_sentry_ctrl_results"):
             return
 

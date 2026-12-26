@@ -32,7 +32,8 @@ import time
 import os
 import json
 import subprocess
-import queue
+import random
+import shutil
 from pathlib import Path
 
 from .hevc_annexb import HevcAnnexBFrameExtractor
@@ -86,6 +87,13 @@ class VideoStreamer:
 
         # 帧计数器
         self.frame_id = 0
+        self._lock = threading.Lock()
+        self._preset = False
+        self._sample = []
+        self._generation = 0
+        self.error = ""
+        self.loss_enabled = False
+        self._reset_metrics()
         self.frame_extractor = HevcAnnexBFrameExtractor()
 
         # 日志回调
@@ -150,8 +158,86 @@ class VideoStreamer:
             self.sock.close()
         self._log("推流器已完全停止")
 
+    def _reset_metrics(self):
+        self.attempted = self.dropped = self.sent = self.errors = 0
+        self.fps = self._frames = 0
+        self._since = time.monotonic()
+
+    def set_loss(self, enabled):
+        with self._lock:
+            if self.loss_enabled != enabled:
+                self.loss_enabled = enabled
+                self._reset_metrics()
+
+    def start_1080p60(self):
+        if self.is_streaming:
+            raise ValueError("请先停止正在运行的推流")
+        self.error = ""
+        self._reset_metrics()
+        self._preset = True
+        self.paused = False
+        self.is_streaming = True
+
+    @staticmethod
+    def _ffmpeg():
+        return os.getenv("RM_SIM_FFMPEG") or shutil.which("ffmpeg") or "ffmpeg"
+
+    def _prepare_sample(self):
+        # 预编码两秒动态测试图，避免 CPU 实时转码速度决定实际发送频率。
+        cmd = [self._ffmpeg(), "-v", "error", "-f", "lavfi", "-i",
+               "testsrc2=size=1920x1080:rate=60", "-frames:v", "120", "-pix_fmt", "yuv420p",
+               "-c:v", "libx265", "-preset", "ultrafast", "-tune", "zerolatency",
+               "-x265-params", "keyint=15:min-keyint=15:scenecut=0:repeat-headers=1:log-level=error",
+               "-f", "hevc", "-"]
+        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.ffmpeg_process = process
+        try:
+            data, err = process.communicate(timeout=45)
+            if process.returncode:
+                raise RuntimeError(err.decode(errors="replace")[-300:] or "FFmpeg 编码终止")
+            extractor = HevcAnnexBFrameExtractor()
+            frames = extractor.push(data) + extractor.flush()
+            if len(frames) != 120:
+                raise ValueError(f"预编码帧数异常 {len(frames)}/120")
+            self._sample = frames
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            self.ffmpeg_process = None
+
+    def _run_preset(self, generation):
+        if not self._sample:
+            self._prepare_sample()
+        index = 0
+        self._since = time.monotonic()
+        deadline = self._since + 1 / 60
+        while self.running and self.is_streaming and generation == self._generation:
+            if self.paused:
+                time.sleep(0.02)
+                self._since = time.monotonic()
+                deadline = self._since + 1 / 60
+                self._frames = 0
+                continue
+            wait = deadline - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            if generation != self._generation or self.paused:
+                continue
+            self._send_frame(self._sample[index % len(self._sample)])
+            index += 1
+            deadline += 1 / 60
+            if time.monotonic() - deadline > 0.05:
+                deadline = time.monotonic() + 1 / 60
+
     def start_streaming(self):
         """开始推流 (由 Web 界面手动触发)"""
+        if self.is_streaming:
+            return False
+        self._preset = False
+        self.error = ""
+        self._reset_metrics()
         if not self.current_video:
             self._log("错误: 未设置视频源")
             return False
@@ -168,6 +254,7 @@ class VideoStreamer:
     def stop_streaming(self):
         """停止推流"""
         self.is_streaming = False
+        self._generation += 1
         self._stop_ffmpeg()
         self._log("推流已停止")
 
@@ -220,11 +307,19 @@ class VideoStreamer:
         return list(set(videos))
 
     def get_status(self):
+        with self._lock:
+            return self._status()
+
+    def _status(self):
         """获取当前状态"""
         return {
             "is_streaming": self.is_streaming,
             "paused": self.paused,
             "current_video": os.path.basename(self.current_video) if self.current_video else "",
+            "preset": self._preset, "preparing": self._preset and not self._sample and self.is_streaming,
+            "error": self.error, "loss": self.loss_enabled, "attempted": self.attempted,
+            "dropped": self.dropped, "sent": self.sent, "errors": self.errors,
+            "fps": self.fps if self.is_streaming and not self.paused else 0,
             "frame_id": self.frame_id
         }
 
@@ -236,7 +331,7 @@ class VideoStreamer:
         # FFmpeg 命令: 读取视频 -> HEVC 编码 -> 输出原始 HEVC 流到 stdout
         # 增加 Annex B 格式支持 (vbsf hevc_mp4toannexb) 确保码流包含必要头信息
         cmd = [
-            "ffmpeg",
+            self._ffmpeg(),
             "-re",                       # 按原始帧率读取
             "-stream_loop", "-1",        # 循环播放
             "-i", self.current_video,
@@ -269,12 +364,14 @@ class VideoStreamer:
 
     def _stop_ffmpeg(self):
         """停止 FFmpeg 进程"""
-        if self.ffmpeg_process:
+        process = self.ffmpeg_process
+        if process:
             try:
-                self.ffmpeg_process.terminate()
-                self.ffmpeg_process.wait(timeout=2)
-            except:
-                self.ffmpeg_process.kill()
+                process.terminate()
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
             self.ffmpeg_process = None
             self._log("FFmpeg 进程已停止")
 
@@ -289,6 +386,17 @@ class VideoStreamer:
             # 暂停状态
             if self.paused:
                 time.sleep(0.1)
+                continue
+
+            if self._preset:
+                generation = self._generation
+                try:
+                    self._run_preset(generation)
+                except Exception as exc:
+                    if generation == self._generation:
+                        self.error = str(exc)
+                        self._log(f"1080p60 启动失败: {exc}")
+                        self.is_streaming = False
                 continue
 
             # 启动 FFmpeg (如果尚未启动)
@@ -325,6 +433,15 @@ class VideoStreamer:
             分片序号（2 字节）
             当前帧总字节数（4 字节）
         """
+        with self._lock:
+            self._send_packets(data)
+            self._frames += 1
+            now = time.monotonic()
+            if now - self._since >= 1:
+                self.fps = round(self._frames / (now - self._since), 2)
+                self._since, self._frames = now, 0
+
+    def _send_packets(self, data):
         data_len = len(data)
         max_chunk_data = self.MAX_PAYLOAD_SIZE - self.HEADER_SIZE
         total_chunks = (data_len + max_chunk_data - 1) // max_chunk_data
@@ -344,9 +461,15 @@ class VideoStreamer:
 
             packet = header + chunk_data
 
+            self.attempted += 1
+            if self.loss_enabled and random.random() < 0.05:
+                self.dropped += 1
+                continue
             try:
                 self.sock.sendto(packet, (self.target_ip, self.port))
+                self.sent += 1
             except Exception as e:
+                self.errors += 1
                 self._log(f"UDP 发送错误: {e}")
                 break
 

@@ -33,6 +33,13 @@ if (!hasSocketIo || !hasVue) {
     el: '#app',
     data: {
         connected: false,
+        broker: { records: [] },
+        gate: { rejected: 0 },
+        assembly: { next: [], phase: 'idle' },
+        blind: { red: 0, blue: 0 },
+        hitTarget: 1,
+        scenarioError: '',
+        performanceDirty: false,
         currentRobotId: 1, // 当前登录机器人 ID
         baseTeam: 'red',
         outpostTeam: 'red',
@@ -390,24 +397,13 @@ if (!hasSocketIo || !hasVue) {
             offset_y: [0, 24, 58],
             sender_id: 7
         },
-        robotPerformanceForm: {
-            shooter: 1,
-            chassis: 1,
-            sentry_control: 0
-        },
         robotPerformanceShooterOptions: [
-            { value: 0, label: '0: 初始设置' },
             { value: 1, label: '1: 冷却优先' },
             { value: 2, label: '2: 爆发优先' },
-            { value: 3, label: '3: 英雄近战优先' },
-            { value: 4, label: '4: 英雄远程优先' }
         ],
         robotPerformanceChassisOptions: [
-            { value: 0, label: '0: 初始设置' },
             { value: 1, label: '1: 血量优先' },
             { value: 2, label: '2: 功率优先' },
-            { value: 3, label: '3: 英雄近战优先' },
-            { value: 4, label: '4: 英雄远程优先' }
         ],
         robotPerformanceSentryControlOptions: [
             { value: 0, label: '0: 哨兵自动控制' },
@@ -562,16 +558,7 @@ if (!hasSocketIo || !hasVue) {
         ]
     },
     mounted() {
-        // 从 localStorage 读取当前机器人 ID
-        const savedRobotId = localStorage.getItem('currentRobotId');
-        if (savedRobotId !== null) {
-            const robotId = Number(savedRobotId);
-            if (this.operatorRobotIds.includes(robotId)) {
-                this.currentRobotId = robotId;
-            } else {
-                localStorage.setItem('currentRobotId', String(this.currentRobotId));
-            }
-        }
+        // 首次连接和重连均使用服务端身份，避免旧标签页覆盖启动参数。
         this.syncRobotPathPlanEditorFromInfo(this.robotPathPlanInfo);
         this.$nextTick(() => {
             this.initCanvas();
@@ -594,8 +581,6 @@ if (!hasSocketIo || !hasVue) {
             this.simulationUiMessage = '';
             this.initCanvas();
             this.initPathPlanCanvas();
-            // 连接建立时，发送当前机器人 ID 给服务器
-            this.sendCommand('set_current_robot', { robot_id: this.currentRobotId });
         });
 
         socket.on('disconnect', () => {
@@ -603,7 +588,12 @@ if (!hasSocketIo || !hasVue) {
             this.simulationUiMessage = '与仿真服务的连接已断开，赛事控制暂不可用';
         });
 
+        socket.on('command_error', error => { this.scenarioError = error; });
         socket.on('update', (data) => {
+            this.broker = data.broker || this.broker;
+            this.gate = data.gate || this.gate;
+            this.assembly = data.assembly || this.assembly;
+            this.blind = data.blind || this.blind;
             // 如果后端有 currentRobotId，同步过来
             this.robotIds = data.robotIds || this.robotIds;
             const robotId = Number(data.currentRobotId);
@@ -648,7 +638,7 @@ if (!hasSocketIo || !hasVue) {
             }
             const nextTechCoreMotionState = Object.assign(
                 {},
-                this.techCoreMotionState,
+                { remain_time_all: null, remain_time_step: null },
                 data.techCoreMotionState || {}
             );
             if (nextTechCoreMotionState.basic_state === undefined) {
@@ -674,7 +664,7 @@ if (!hasSocketIo || !hasVue) {
                 this.syncRobotInjuryFormFromState();
             }
             this.robotPerformanceSelectionSync = data.robotPerformanceSelectionSync || this.robotPerformanceSelectionSync;
-            if (!this.isEditingRobotPerformanceForm) {
+            if (!this.isEditingRobotPerformanceForm && !this.performanceDirty) {
                 this.robotPerformanceForm.shooter = Number(this.robotPerformanceSelectionSync.shooter ?? this.robotPerformanceForm.shooter);
                 this.robotPerformanceForm.chassis = Number(this.robotPerformanceSelectionSync.chassis ?? this.robotPerformanceForm.chassis);
                 this.robotPerformanceForm.sentry_control = Number(this.robotPerformanceSelectionSync.sentry_control ?? this.robotPerformanceForm.sentry_control);
@@ -794,12 +784,18 @@ if (!hasSocketIo || !hasVue) {
     methods: {
         // 当前机器人改变时触发
         onCurrentRobotChanged() {
+            this.performanceDirty = false;
             // 保存到 localStorage
             localStorage.setItem('currentRobotId', this.currentRobotId.toString());
             // 发送给服务器
             this.sendCommand('set_current_robot', { robot_id: this.currentRobotId });
         },
         sendCommand(cmd, data = {}) {
+            this.scenarioError = '';
+            if (!this.connected) {
+                this.scenarioError = 'Web 已断开，操作未发送';
+                return;
+            }
             socket.emit('referee_command', { command: cmd, ...data });
         },
         sendSimulationControl(action) {
@@ -1828,6 +1824,7 @@ if (!hasSocketIo || !hasVue) {
             });
         },
         sendRobotPerformanceSelection() {
+            this.performanceDirty = false;
             this.sendCommand('set_robot_performance_selection_sync', Object.assign({}, this.robotPerformanceForm));
         },
         sendSentryStatusSync() {
@@ -2016,14 +2013,14 @@ if (!hasSocketIo || !hasVue) {
                 moving: { basic_state: 2 },
                 arrived: { basic_state: 3 },
                 reset: {
-                    maximum_difficulty_level: 1,
+                    maximum_difficulty_level: 4,
                     basic_state: 1,
                     putin_state: 0,
                     move_state: 0,
                     rotate_state: 0,
                     enemy_core_status: 0,
-                    remain_time_all: 0,
-                    remain_time_step: 0
+                    remain_time_all: null,
+                    remain_time_step: null
                 }
             };
             const patch = presets[presetName];
@@ -2386,7 +2383,7 @@ if (!hasSocketIo || !hasVue) {
             const isBlue = robotId >= 100;
             const isActive = index === this.draggingRobot;
             const roleMap = {
-                1: { icon: 'H', label: 'Hero' },
+                1: { icon: 'H', label: '重装' },
                 3: { icon: 'I', label: 'Infantry' },
                 4: { icon: 'I', label: 'Infantry' },
                 7: { icon: 'T', label: 'Sentry' }

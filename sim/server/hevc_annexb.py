@@ -98,20 +98,10 @@ class HevcAnnexBFrameExtractor:
 
     @staticmethod
     def _find_start_code(data: bytearray, start: int) -> int:
-        limit = len(data) - 3
-        index = max(0, start)
-        while index <= limit:
-            if data[index] == 0x00 and data[index + 1] == 0x00:
-                if data[index + 2] == 0x01:
-                    return index
-                if (
-                    index + 3 < len(data)
-                    and data[index + 2] == 0x00
-                    and data[index + 3] == 0x01
-                ):
-                    return index
-            index += 1
-        return -1
+        index = data.find(b"\x00\x00\x01", max(0, start))
+        if index > max(0, start) and data[index - 1] == 0:
+            return index - 1
+        return index
 
     @staticmethod
     def _start_code_len(data: Union[bytes, bytearray], index: int) -> int:

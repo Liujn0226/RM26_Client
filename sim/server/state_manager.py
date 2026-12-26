@@ -16,7 +16,9 @@
     - 提供状态读写的线程安全访问
 """
 
+import math
 import time
+from .scenarios import BattleScenarios
 import threading
 from datetime import datetime
 
@@ -66,17 +68,10 @@ class StateManager:
             "last_command_team": "",
         }
 
-        self.tech_core_motion_state = {
-            "maximum_difficulty_level": 1,
-            "basic_state": 1,
-            "status": 1,  # 兼容旧版模拟器界面和状态结构
-            "putin_state": 0,
-            "move_state": 0,
-            "rotate_state": 0,
-            "enemy_core_status": 0,
-            "remain_time_all": 0,
-            "remain_time_step": 0,
-        }
+        self.scenarios = BattleScenarios()
+        self._countdown_end = None
+        self.locked_uplinks = 0
+        self.last_locked_topic = ""
 
         self.deploy_mode_status_by_team = self._create_deploy_mode_status_by_team()
         self.deploy_mode_status = 0
@@ -675,6 +670,54 @@ class StateManager:
         self.running = False
         self.log("System", "Simulation Stopped")
 
+    def _arm_countdown(self, seconds):
+        self.locked_uplinks = 0
+        self.last_locked_topic = ""
+        self._countdown_end = time.monotonic() + seconds if seconds else None
+        self.game_status["is_paused"] = seconds == 0
+
+    def _advance_countdown(self):
+        # 手动开启的五秒场景不能被后台 1 Hz 循环提前扣去第一秒。
+        game = self.game_status
+        if game["current_stage"] != 3 or self._match_simulation_clock_active:
+            self._countdown_end = None
+        if self._countdown_end is not None and not game["is_paused"]:
+            left = max(0, math.ceil(self._countdown_end - time.monotonic()))
+            game.update(stage_countdown_sec=left, stage_elapsed_sec=max(0, 5 - left))
+            if not left:
+                game.update(current_stage=4, stage_countdown_sec=420, stage_elapsed_sec=0)
+                self._countdown_end = None
+                self.log("Referee", "五秒倒计时结束，进入比赛")
+
+    def reject_locked_uplink(self, topic):
+        with self.lock:
+            self._advance_countdown()
+            if self.game_status["current_stage"] != 3:
+                return False
+            self.locked_uplinks += 1
+            self.last_locked_topic = topic
+            self.log("Gate", f"阶段 3 收到上行 {topic}，已拒绝，不补发", "error")
+            return True
+
+    def assembly_action(self, action, core=None):
+        with self.lock:
+            self.scenarios.tick(self.game_status)
+            self.scenarios.assembly(action, self.current_robot_id, core)
+            if self.scenarios.result == "四级装配成功":
+                self.global_logistics_status[self._current_team_name() + "_tech_level"] = 4
+            self.log("Assembly", f"{action} {self.scenarios.result}")
+
+    def dart_hit(self, team, target):
+        with self.lock:
+            self.scenarios.tick(self.game_status)
+            param = self.scenarios.hit(team, target)
+            self.log("Dart", f"Event 9 命中方与目标={param}")
+            return param
+
+    @property
+    def tech_core_motion_state(self):
+        return self.scenarios.core
+
     def _update_loop(self):
         while self.running:
             time.sleep(1)
@@ -685,12 +728,14 @@ class StateManager:
                     continue
 
                 stage = self.game_status["current_stage"]
+                timed = self._countdown_end is not None
+                self._advance_countdown()
 
                 # 一键赛事演示由单调时钟以 10 Hz 原子写入阶段，避免与这里的 1 Hz
                 # 传统倒计时重复推进；其余热量、复活等后台状态仍沿用本循环。
                 if (
                     not self._match_simulation_clock_active
-                    and stage in [1, 2, 3, 4]
+                    and not timed and stage in [1, 2, 3, 4]
                 ):  # 有倒计时的阶段
                     self.game_status["stage_countdown_sec"] -= 1
                     self.game_status["stage_elapsed_sec"] += 1
@@ -706,6 +751,7 @@ class StateManager:
                             self.game_status["current_stage"] = 3
                             self.game_status["stage_countdown_sec"] = 5
                             self.game_status["stage_elapsed_sec"] = 0
+                            self._arm_countdown(5)
                             self.log("Referee", "自动进入五秒倒计时 (Stage 3)")
                         elif stage == 3:  # 五秒倒计时结束 -> 比赛开始
                             self.game_status["current_stage"] = 4
@@ -925,9 +971,12 @@ class StateManager:
                 self.game_status["current_stage"] = 3  # 五秒倒计时
                 self.game_status["stage_countdown_sec"] = 5
                 self.game_status["stage_elapsed_sec"] = 0
+                self._arm_countdown(5)
                 self.log("Referee", "进入五秒倒计时 (Stage 3)")
             elif self.game_status["current_stage"] == 3:
                 # 五秒倒计时 -> 比赛中
+                self._countdown_end = None
+                self.game_status["is_paused"] = False
                 self.game_status["current_stage"] = 4  # 比赛中
                 self.game_status["stage_countdown_sec"] = 420  # 7分钟比赛
                 self.game_status["stage_elapsed_sec"] = 0
@@ -1046,6 +1095,11 @@ class StateManager:
         self.deploy_mode_status = 0
         self.global_special_mechanism["mechanism_id"] = [1, 2]
         self.global_special_mechanism["mechanism_time_sec"] = [0, 0]
+        self.scenarios = BattleScenarios()
+        self._countdown_end = None
+        self.locked_uplinks = 0
+        self.last_locked_topic = ""
+        self.robot_static_status.update(performance_system_shooter=1, performance_system_chassis=1)
         self.robot_performance_selection_sync["shooter"] = 1
         self.robot_performance_selection_sync["chassis"] = 1
         self.robot_performance_selection_sync["sentry_control"] = 0
@@ -1131,7 +1185,9 @@ class StateManager:
 
             dart_status["target_id"] = normalized_target
 
-            if bool(open_flag):
+            if open_flag is False and not launch_confirm:
+                dart_status.update(open=0, opening_started_ts=0.0)
+            if open_flag and not launch_confirm and dart_status["open"] == 0:
                 # 请求开闸：进入开启中
                 dart_status["open"] = 1
                 dart_status["opening_started_ts"] = time.time()
@@ -1176,8 +1232,7 @@ class StateManager:
             )
             dart_status["target_id"] = max(1, min(5, int(target_id or 2)))
             dart_status["open"] = max(0, min(2, int(open_state or 0)))
-            if dart_status["open"] != 1:
-                dart_status["opening_started_ts"] = 0.0
+            dart_status["opening_started_ts"] = time.time() if dart_status["open"] == 1 else 0.0
             self.log(
                 "Referee",
                 f"Set {team_name.upper()} DartSelectTargetStatusSync: "
@@ -1279,16 +1334,23 @@ class StateManager:
             }
 
     def set_robot_performance_selection_sync(
-        self, shooter=1, chassis=1, sentry_control=0
+        self, shooter=None, chassis=None, sentry_control=None
     ):
         with self.lock:
-            self.robot_performance_selection_sync = {
-                "shooter": self._normalize_robot_performance_value(shooter, 4),
-                "chassis": self._normalize_robot_performance_value(chassis, 4),
-                "sentry_control": self._normalize_robot_performance_value(
-                    sentry_control, 1
-                ),
-            }
+            patch = {}
+            for name, value, allowed in (
+                ("shooter", shooter, (1, 2)), ("chassis", chassis, (1, 2)),
+                ("sentry_control", sentry_control, (0, 1)),
+            ):
+                if value is not None:
+                    if value not in allowed:
+                        raise ValueError(f"无效的性能选项 {name}={value}")
+                    patch[name] = int(value)
+            if not patch:
+                raise ValueError("性能指令为空")
+            self.robot_performance_selection_sync.update(patch)
+            for key in ("shooter", "chassis"):
+                self.robot_static_status["performance_system_" + key] = self.robot_performance_selection_sync[key]
             self.log(
                 "Referee",
                 "Set RobotPerformanceSelectionSync: "
@@ -1351,6 +1413,10 @@ class StateManager:
             normalized["max_chassis_energy"] = self._normalize_robot_status_uint(
                 source.get("max_chassis_energy", normalized["max_chassis_energy"]), 120
             )
+            for key in ("shooter", "chassis"):
+                value = normalized["performance_system_" + key]
+                if value in (1, 2):
+                    self.robot_performance_selection_sync[key] = value
             self.robot_static_status = normalized
             self.log("Referee", f"Set RobotStaticStatus: {normalized}")
             return dict(self.robot_static_status)
@@ -1569,12 +1635,21 @@ class StateManager:
 
     def pause_match(self):
         with self.lock:
+            if self.game_status["is_paused"]:
+                return
+            self._advance_countdown()
             self.game_status["is_paused"] = True
+            self.scenarios.tick(self.game_status)
+            if self._countdown_end is not None:
+                self._paused_at = time.monotonic()
             self.log("Referee", "比赛暂停")
 
     def resume_match(self):
         with self.lock:
+            if self.game_status["is_paused"] and self._countdown_end is not None:
+                self._countdown_end += time.monotonic() - self._paused_at
             self.game_status["is_paused"] = False
+            self.scenarios.tick(self.game_status)
             self.log("Referee", "比赛恢复")
 
     def end_match(self):
@@ -1860,9 +1935,13 @@ class StateManager:
                 else max(0, int(countdown_sec))
             )
 
+            self._countdown_end = None
             self.game_status["current_stage"] = next_stage
             self.game_status["stage_countdown_sec"] = next_countdown
             self.game_status["is_paused"] = False
+            if next_stage == 3:
+                self._arm_countdown(next_countdown)
+            self.scenarios.tick(self.game_status)
             if next_stage == 4:
                 self.game_status["stage_elapsed_sec"] = max(0, 420 - next_countdown)
             else:
@@ -1928,6 +2007,9 @@ class StateManager:
             self.game_status["stage_countdown_sec"] = next_value
 
             current_stage = int(self.game_status.get("current_stage", 0))
+            if current_stage == 3:
+                self._countdown_end = time.monotonic() + next_value if next_value else None
+                self.game_status["is_paused"] = next_value == 0
             if current_stage == 4:
                 self.game_status["stage_elapsed_sec"] = max(0, 420 - next_value)
 
@@ -2292,6 +2374,8 @@ class StateManager:
         remain_time_step=None,
     ):
         with self.lock:
+            if self.scenarios.phase != "idle":
+                raise ValueError("请先结束自动装配，再手动修改科技核心")
             if maximum_difficulty_level is not None:
                 self.tech_core_motion_state["maximum_difficulty_level"] = max(
                     0, int(maximum_difficulty_level)
@@ -2311,14 +2395,11 @@ class StateManager:
                 self.tech_core_motion_state["enemy_core_status"] = max(
                     0, int(enemy_core_status)
                 )
-            if remain_time_all is not None:
-                self.tech_core_motion_state["remain_time_all"] = max(
-                    0, int(remain_time_all)
-                )
-            if remain_time_step is not None:
-                self.tech_core_motion_state["remain_time_step"] = max(
-                    0, int(remain_time_step)
-                )
+            for key, value in (("remain_time_all", remain_time_all), ("remain_time_step", remain_time_step)):
+                if value in ("", None):
+                    self.tech_core_motion_state.pop(key, None)
+                else:
+                    self.tech_core_motion_state[key] = max(0, int(value))
 
             self.log(
                 "Referee",
@@ -2329,8 +2410,8 @@ class StateManager:
                 f"move={self.tech_core_motion_state['move_state']} "
                 f"rotate={self.tech_core_motion_state['rotate_state']} "
                 f"enemy={self.tech_core_motion_state['enemy_core_status']} "
-                f"remain_all={self.tech_core_motion_state['remain_time_all']} "
-                f"remain_step={self.tech_core_motion_state['remain_time_step']}",
+                f"remain_all={self.tech_core_motion_state.get('remain_time_all', '-')} "
+                f"remain_step={self.tech_core_motion_state.get('remain_time_step', '-')}",
             )
 
     def log_event_publish(self, event_id, param=""):
@@ -2509,6 +2590,9 @@ class StateManager:
 
             previous_stage = int(self.game_status.get("current_stage", 0))
             next_stage = max(0, min(5, int(current_stage)))
+            if next_stage == 3 and previous_stage != 3:
+                self.locked_uplinks = 0
+                self.last_locked_topic = ""
             self.game_status["current_stage"] = next_stage
             self.game_status["stage_countdown_sec"] = max(0, int(stage_countdown_sec))
             self.game_status["stage_elapsed_sec"] = max(0, int(stage_elapsed_sec))
@@ -2872,6 +2956,8 @@ class StateManager:
 
     def get_state(self):
         with self.lock:
+            self._advance_countdown()
+            self.scenarios.tick(self.game_status)
             game_status_payload = self.game_status.copy()
             # Web 管理端仍消费 gameStatus.red_economy/blue_economy，先保留兼容导出。
             game_status_payload.update(self.global_logistics_status)
@@ -2886,7 +2972,8 @@ class StateManager:
                 },
                 "selectedRuneTeam": str(self.active_rune_team),
                 "airSupport": dict(self.air_support),
-                "techCoreMotionState": self.tech_core_motion_state.copy(),
+                **self.scenarios.snapshot(),
+                "gate": {"rejected": self.locked_uplinks, "last": self.last_locked_topic},
                 "deployModeStatus": int(
                     self.deploy_mode_status_by_team.get(self._current_team_name(), 0)
                 ),

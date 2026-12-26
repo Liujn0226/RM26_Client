@@ -12,7 +12,8 @@ class VideoPacketsTest(unittest.TestCase):
         for size in (1, 1391, 1392, 1393, 2784, 5000):
             with self.subTest(size=size):
                 source = (bytes(range(256)) * 20)[:size]
-                sim = VideoStreamer.__new__(VideoStreamer)
+                sim = VideoStreamer()
+                sim.sock.close()
                 sim.target_ip, sim.port = "127.0.0.1", 3334
                 sim.frame_id, sim.sock, sim._log = 65535, Mock(), Mock()
                 sim._send_frame(source)

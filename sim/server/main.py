@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: MIT
 """
-RoboMaster 2026 模拟服务器入口
+RoboMaster 2027 模拟服务器入口
 
 @file main.py
 @brief FastAPI + SocketIO 模拟服务器，用于无硬件时测试客户端
@@ -22,6 +22,8 @@ RoboMaster 2026 模拟服务器入口
 """
 
 import argparse
+import atexit
+from server.demo_broker import DemoBroker
 import os
 import shutil
 import sys
@@ -103,7 +105,16 @@ parser.add_argument(
     default=getenv_int("RM_SIM_CURRENT_ROBOT_ID", getenv_int("RM_CLIENT_ROBOT_ID", 1)),
     help="Current operator robot ID used for MQTT perspective and current robot data (default: 1)",
 )
+parser.add_argument("--managed-broker", action="store_true",
+                    help="Start an isolated local Mosquitto and enable restart testing")
 args = parser.parse_args()
+demo_broker = None
+if args.managed_broker:
+    if args.mqtt_host != "127.0.0.1" or args.web_host not in ("127.0.0.1", "localhost"):
+        parser.error("隔离 Broker 仅允许本机 Web 和 MQTT 回环地址")
+    demo_broker = DemoBroker(args.mqtt_port)
+    atexit.register(demo_broker.close)
+    demo_broker.start()
 
 print(f"Target IP: {args.target_ip}")
 print(f"MQTT Broker: {args.mqtt_host}:{args.mqtt_port}")
@@ -116,6 +127,7 @@ print(f"UDP Sender: {'已启用' if args.enable_udp_sender else '已禁用 (MQTT
 # StateManager: 管理比赛状态（分数、血量、阶段等）
 state_manager = StateManager()
 state_manager.current_robot_id = args.current_robot_id
+state_manager.set_robot_static_status({"robot_id": args.current_robot_id, "robot_type": args.current_robot_id % 100})
 # MQTTPublisher（可选）：向客户端发布 RobotRespawnStatus 等主题
 mqtt_publisher = None
 mqtt_started = False
@@ -172,6 +184,19 @@ industrial_camera_streamer.start()
 def _build_console_state():
     """构造 Web 控制台统一状态，确保视频与工业相机状态总是一起返回。"""
     state = state_manager.get_state()
+    subscribed = mqtt_publisher.subscribed_at if mqtt_publisher else None
+    ready = demo_broker.ready_at if demo_broker else None
+    state["broker"] = {
+        "managed": bool(demo_broker),
+        "status": demo_broker.status if demo_broker else "外部服务",
+        "address": f"{args.mqtt_host}:{args.mqtt_port}",
+        "connected": bool(mqtt_publisher and mqtt_publisher.connected),
+        "subscribed": subscribed is not None,
+        "connections": mqtt_publisher.connections if mqtt_publisher else 0,
+        "recovery": round((subscribed - ready) * 1000)
+                    if ready and subscribed and subscribed >= ready and mqtt_publisher.connections > 1 else None,
+        "records": list(reversed(mqtt_publisher.records.copy())) if mqtt_publisher else [],
+    }
     state["videos"] = video_streamer.get_available_videos()
     state["videoStatus"] = video_streamer.get_status()
     state["industrialCameraStatus"] = industrial_camera_streamer.get_status()
@@ -208,7 +233,7 @@ def _normalize_rune_type(rune_type: object) -> int:
 
 # 初始化 FastAPI 和 SocketIO
 # 创建异步 SocketIO 服务器，允许跨域
-sio = socketio.AsyncServer(async_mode="asgi", cors_allowed_origins="*")
+sio = socketio.AsyncServer(async_mode="asgi", cors_allowed_origins=None if demo_broker else "*")
 # 创建 FastAPI 应用
 app = FastAPI()
 
@@ -311,6 +336,16 @@ async def simulation_control(sid, data):
 
 @sio.event
 async def referee_command(sid, data):
+    try:
+        await _dispatch_command(sid, data)
+    except (ValueError, TypeError, OSError, RuntimeError) as exc:
+        state_manager.log("WebConsole", str(exc), "error")
+        await sio.emit("command_error", str(exc), to=sid)
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True}
+
+
+async def _dispatch_command(sid, data):
     """
     处理来自 Web 控制台的裁判指令
     根据指令类型调用相应的组件方法
@@ -319,7 +354,30 @@ async def referee_command(sid, data):
     print(f"收到指令: {cmd}, 数据: {data}")
     state_manager.log("WebConsole", f"Command: {cmd}", type="command")
 
-    if cmd == "start":
+    if cmd in ("set_match_stage", "assembly", "dart_hit") and match_simulation_engine.get_status().get("status") in ("running", "paused"):
+        raise ValueError("请先停止一键赛事演示，再操作独立场景")
+    if cmd == "broker_restart":
+        if not demo_broker:
+            raise ValueError("仅支持重启本模拟器启动的隔离 Broker")
+        demo_broker.restart()
+    elif cmd == "probe":
+        if not demo_broker or not mqtt_publisher:
+            raise ValueError("仅允许在隔离 Broker 中发送样例")
+        mqtt_publisher.probe(data.get("kind"))
+    elif cmd == "video_1080p60":
+        video_streamer.start_1080p60()
+    elif cmd == "video_loss":
+        video_streamer.set_loss(data.get("enabled") is True)
+    elif cmd == "assembly":
+        state_manager.assembly_action(data.get("action"), data.get("core"))
+        if mqtt_publisher:
+            mqtt_publisher.sync_scenarios(force="core")
+    elif cmd == "dart_hit":
+        if not mqtt_publisher or not mqtt_publisher.connected:
+            raise ValueError("请先连接 MQTT")
+        param = state_manager.dart_hit(data.get("team"), int(data.get("target_id", 0)))
+        mqtt_publisher.publish_event(9, param)
+    elif cmd == "start":
         state_manager.start_match()  # 开始比赛
     elif cmd == "pause":
         state_manager.pause_match()  # 暂停比赛
@@ -479,7 +537,9 @@ async def referee_command(sid, data):
             remain_time_all=data.get("remain_time_all"),
             remain_time_step=data.get("remain_time_step"),
         )
-        if data.get("enemy_core_status") == 1 :
+        if mqtt_publisher:
+            mqtt_publisher.sync_scenarios(force="core")
+        if data.get("enemy_core_status") == 1:
             if mqtt_publisher:
                 mqtt_publisher.publish_event(14, "")
 
@@ -529,10 +589,12 @@ async def referee_command(sid, data):
             mqtt_publisher.publish_robot_module_status(state_manager.get_state())
     elif cmd == "set_robot_performance_selection_sync":
         state_manager.set_robot_performance_selection_sync(
-            shooter=data.get("shooter", 1),
-            chassis=data.get("chassis", 1),
-            sentry_control=data.get("sentry_control", 0),
+            shooter=data.get("shooter"),
+            chassis=data.get("chassis"),
+            sentry_control=data.get("sentry_control"),
         )
+        if mqtt_publisher:
+            mqtt_publisher.sync_scenarios(force="performance")
 
     elif cmd == "set_sentry_status_sync":
         state_manager.set_sentry_status_sync(
@@ -552,10 +614,7 @@ async def referee_command(sid, data):
             result_code=result_code,
         )
         if mqtt_publisher:
-            mqtt_publisher.publish_sentry_ctrl_result(
-                command_id=command_id,
-                result_code=result_code,
-            )
+            mqtt_publisher.publish_pending_sentry_ctrl_results()
 
     elif cmd == "send_custom_byte_block":
         try:
@@ -705,6 +764,9 @@ async def referee_command(sid, data):
             static_status["robot_id"] = robot_id
             static_status["robot_type"] = int(robot_id) % 100
             state_manager.set_robot_static_status(static_status)
+        if previous_robot_id != robot_id:
+            state_manager.assembly_action("reset")
+            state_manager.set_robot_performance_selection_sync(1, 1, 0)
         if mqtt_publisher:
             mqtt_publisher.current_robot_id = robot_id
         if udp_sender:
@@ -775,8 +837,7 @@ async def referee_command(sid, data):
             team_name,
         )
         if mqtt_publisher:
-            hit_team = 1 if team_name == "red" else 2
-            mqtt_publisher.publish_event(9, f"{hit_team},{target_id}")
+            mqtt_publisher.sync_scenarios(force="dart")
     elif cmd in ("set_dart_gate_status", "set_ally_dart_gate_status"):
         target_id = int(data.get("target_id", 2))
         open_state = int(data.get("open_state", 2))
@@ -787,6 +848,7 @@ async def referee_command(sid, data):
             f"{str(team_name).upper()} dart gate status sync: target_id={target_id}, open={open_state}",
         )
         if mqtt_publisher:
+            mqtt_publisher.sync_scenarios(force="dart")
             if open_state == 2 and team_name != _current_operator_team():
                 mqtt_publisher.publish_event(10, "")
     elif cmd == "trigger_base_under_attack":
@@ -1008,6 +1070,17 @@ async def startup_event():
     """
     sio.start_background_task(broadcast_state)
     sio.start_background_task(run_match_simulation)
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    industrial_camera_streamer.stop()
+    video_streamer.stop()
+    state_manager.stop()
+    if mqtt_publisher:
+        mqtt_publisher.stop()
+    if demo_broker:
+        demo_broker.close()
 
 
 if __name__ == "__main__":

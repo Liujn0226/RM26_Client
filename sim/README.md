@@ -24,7 +24,7 @@ flowchart LR
 ## 环境要求
 
 - Python 3.11 或更高版本
-- Python Protobuf `6.33.2` 或更高的 `6.x` 版本
+- Python Protobuf `6.33.5` 或更高的 `6.x` 版本
 - Mosquitto 或兼容的 MQTT Broker
 - FFmpeg（仅视频相关功能需要）
 - Node.js 18 或更高版本（仅运行前端几何测试需要）
@@ -87,6 +87,44 @@ python -m pip install -e sim
 模拟器与客户端应显式使用同一组 Broker 地址、端口和机器人 ID。通过环境变量覆盖配置时，
 请同时检查客户端的 `config.json`。正式入口 `run_sim.sh` 默认使用 `3333`；只有直接执行
 `python -m server.main` 时，服务端自身的 MQTT 默认值才是 `1883`。两种启动方式不要混用默认端口。
+
+## 2027 联调台（模块四第一部分）
+
+在 Windows 上完成上面的依赖安装后，从仓库根目录启动。需要本机安装 Mosquitto，
+并提供支持 libx265 的 FFmpeg。若 FFmpeg 已在 PATH 中，可省略设置路径的那一行。
+
+```powershell
+Set-Location E:\RM26_Client
+$env:RM_SIM_FFMPEG = 'E:\rm\vcpkg\installed\x64-windows\tools\ffmpeg\ffmpeg.exe'
+.\sim\.venv\Scripts\python.exe .\sim\server.py --managed-broker --mqtt-port 3333 --web-port 8000 --current-robot-id 1
+```
+
+打开 <http://127.0.0.1:8000>，等待顶部显示“MQTT 已订阅”。客户端使用相同的 MQTT
+地址、端口和机器人 ID。若 3333 已被占用，可将双方端口都改为 18883。托管模式只在本机
+回环地址启动自己的 Mosquitto，按 Ctrl+C 退出时一并清理。若要使用已有 Broker，去掉
+`--managed-broker`，此时断网和样例上行按钮禁用。手动测试前先停止并复位一键赛事演示。
+
+| 场景 | 操作与检查 |
+| --- | --- |
+| 协议和网页 | 核对 2027 联调台、Broker 地址、订阅状态和 MQTT 收发记录。下方的协议检查器可校验 Python 生成代码。 |
+| 阶段和闭锁 | 点“倒计时 5 s”，观察自动进入比赛。再点“保持阶段 3 · 0 s”，等客户端显示闭锁后尝试控制，违规上行应保持 0。点“比赛中”解除。若模拟器收到违规上行，会计数并拒绝执行。 |
+| 飞镖致盲 | 在比赛中选择目标，点“红方命中蓝方”，查看 Event 9 和蓝方计时。交换双方再测。仅选靶不会触发致盲。 |
+| 四级装配 | 使用重装 1 或 101，点“开始四级”和“核心到位”，从到位开始计 45 秒。依次完成放入、平移、P 轴旋转、Q 轴旋转和确认，每步先 A 后 B。除 P 轴外，同步步骤间隔限 5 秒。另测只放入 A 后等待超时、到位后等待总超时和取消。 |
+| 性能体系 | 更改发射机构、底盘或哨兵控制，点“同步性能”，检查 RobotPerformanceSelectionSync 回包。 |
+| 哨兵与飞镖 | 比赛中从客户端发指令或在托管模式点两个上行样例，分别核对 SentryCtrlCommand → SentryCtrlResult 和 DartCommand → DartSelectTargetStatusSync。 |
+| 主图传 | 点“1080p60 测试图”，等待首次预编码，观察发送 FPS。接收端监听 UDP 3334，单包含 8 字节头最多 1400 字节。 |
+| 随机丢包 | 推流时点“开启 5% 随机丢包”，观察丢弃数和比例。每个分片独立随机，短时比例会波动。切换开关会清零统计，关闭后丢弃数应保持 0。 |
+| Broker 重连 | 点“断网 2 s 并重启”，等待连接次数增加和恢复订阅，再发一条样例确认回包。网页计时从 Broker 重新可连接到模拟器收到 SUBACK，客户端恢复时间需要单独测。 |
+
+四级装配默认已解锁，网页按钮模拟物理核心到位及动作。Web 样例验证模拟器与 Broker 的收发，
+验证真实客户端的闭锁时应从客户端操作。视频 FPS 是发送端统计，显示帧率需看客户端日志。
+
+以下自动验收会单独选择本机空闲端口，运行真实 MQTT 收发、闭锁、Broker 重启和 HEVC
+视频收发、解码及丢包检查，无需提前启动模拟器或客户端。两组用例结束应显示 `OK`。
+
+```powershell
+.\sim\.venv\Scripts\python.exe .\sim\check_module4.py
+```
 
 ## 验证
 

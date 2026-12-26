@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sim"
 version = "0.1.0"
-description = "RoboMaster 2026 simulation server"
+description = "RoboMaster 2027 simulation server"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -16,7 +16,7 @@ dependencies = [
     "opencv-python",
     "numpy",
     "paho-mqtt",
-    "protobuf>=6.33.2,<7",
+    "protobuf>=6.33.5,<7",
 ]
 
 [tool.setuptools.packages.find]
